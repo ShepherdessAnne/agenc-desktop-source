@@ -2926,6 +2926,7 @@ export function Transcript({
                   onOpen={openPicture}
                   cwd={cwd}
                 />
+                <PersonActions text={presentation.text} />
               </div>
             );
           }

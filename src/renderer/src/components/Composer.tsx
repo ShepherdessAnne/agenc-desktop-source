@@ -83,6 +83,13 @@ import { ModelPickerDialog, type PickerModel } from "./ModelPickerDialog.js";
 import { agentLabel, AGENT_LIST_ROWS, AgentList, RecipientMarks, AgentPicker, useOutsideAgents, type AgentPickerProps } from "./AgentPicker.js";
 import "./agent-picker.css";
 import {
+  filterSavedPrompts,
+  insertPromptText,
+  useSavedPrompts,
+  type SavedPrompt,
+} from "../savedPrompts.js";
+import "./composer-prompts.css";
+import {
   MAX_VOICE_NOTE_BYTES,
   formatComposerContent,
   isAudioPath,
@@ -970,6 +977,55 @@ export function Composer({
   const pendingInsertFocusRef = useRef<{ draftKey: string | undefined } | null>(null);
   const [mention, setMention] = useState<ComposerMentionState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
+  // Saved prompts: a list over the message box, opened by its button or
+  // Ctrl/Cmd+P. It has its own search field; picking puts the prompt's
+  // text at the cursor the box had when the list opened, unsent.
+  const savedPrompts = useSavedPrompts();
+  const [promptsOpen, setPromptsOpen] = useState(false);
+  const [promptQuery, setPromptQuery] = useState("");
+  const [promptIndex, setPromptIndex] = useState(0);
+  const promptSearchRef = useRef<HTMLInputElement | null>(null);
+  const promptCaretRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const promptMatches = filterSavedPrompts(savedPrompts, promptQuery);
+  const activePromptIndex = Math.min(promptIndex, Math.max(0, promptMatches.length - 1));
+  const openPrompts = (): void => {
+    const textarea = textareaRef.current;
+    promptCaretRef.current = {
+      start: textarea?.selectionStart ?? value.length,
+      end: textarea?.selectionEnd ?? value.length,
+    };
+    setMention(null);
+    setPromptQuery("");
+    setPromptIndex(0);
+    setPromptsOpen(true);
+  };
+  const closePrompts = (refocus = true): void => {
+    setPromptsOpen(false);
+    if (refocus) {
+      const textarea = textareaRef.current;
+      if (textarea !== null) {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(promptCaretRef.current.start, promptCaretRef.current.end);
+      }
+    }
+  };
+  const pickPrompt = (prompt: SavedPrompt): void => {
+    const insertion = insertPromptText(
+      value, promptCaretRef.current.start, promptCaretRef.current.end, prompt.text,
+    );
+    setValue(insertion.value);
+    setPromptsOpen(false);
+    window.setTimeout(() => {
+      const textarea = textareaRef.current;
+      if (textarea === null) return;
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(insertion.caret, insertion.caret);
+    }, 0);
+  };
+  useEffect(() => {
+    if (promptsOpen) promptSearchRef.current?.focus({ preventScroll: true });
+  }, [promptsOpen]);
+  useEffect(() => { setPromptsOpen(false); }, [draftKey, disabled]);
   const pluginStatus = useSyncExternalStore(
     subscribePluginStatus,
     pluginStatusSnapshot,
@@ -1761,6 +1817,14 @@ export function Composer({
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    // Saved prompts. No other action uses Ctrl/Cmd+P in the message box.
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+      && event.key.toLowerCase() === "p") {
+      event.preventDefault();
+      if (promptsOpen) closePrompts();
+      else openPrompts();
+      return;
+    }
     if (parity && menuOpen && event.key === "Escape") {
       event.preventDefault(); setMention(null); return;
     }
@@ -2001,6 +2065,65 @@ export function Composer({
             ))}
           </div>
         )}
+        {promptsOpen && (
+          <div className="add-menu composer-mention-menu composer-prompts-menu" role="listbox" aria-label="Saved prompts">
+            <input
+              ref={promptSearchRef}
+              className="composer-prompts-search"
+              type="text"
+              value={promptQuery}
+              placeholder="Search saved prompts"
+              aria-label="Search saved prompts"
+              onChange={(event) => { setPromptQuery(event.target.value); setPromptIndex(0); }}
+              onBlur={(event) => {
+                if (!event.currentTarget.parentElement?.contains(event.relatedTarget as Node | null)) {
+                  setPromptsOpen(false);
+                }
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setPromptIndex((current) => moveComposerMentionIndex(
+                    current, promptMatches.length, event.key as "ArrowUp" | "ArrowDown",
+                  ));
+                } else if (event.key === "Enter") {
+                  event.preventDefault();
+                  const prompt = promptMatches[activePromptIndex];
+                  if (prompt !== undefined) pickPrompt(prompt);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  closePrompts();
+                }
+              }}
+            />
+            {savedPrompts.length === 0 ? (
+              <div className="composer-prompts-note" role="status">
+                No saved prompts yet. Add one in Settings &gt; Prompts, or use
+                “Save as prompt” under a message you sent.
+              </div>
+            ) : promptMatches.length === 0 ? (
+              <div className="composer-prompts-note" role="status">
+                No prompts match “{promptQuery.trim()}”.
+              </div>
+            ) : promptMatches.map((prompt, index) => (
+              <button
+                key={prompt.id}
+                type="button"
+                role="option"
+                tabIndex={-1}
+                aria-selected={index === activePromptIndex}
+                className={`add-item ${index === activePromptIndex ? "active" : ""}`}
+                onMouseEnter={() => setPromptIndex(index)}
+                onMouseDown={(event) => { event.preventDefault(); pickPrompt(prompt); }}
+              >
+                <span className="composer-prompt-name">{prompt.name}</span>
+                <span className="composer-prompt-preview">
+                  {prompt.text.split("\n").find((line) => line.trim().length > 0) ?? ""}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
         </div>
         <div className="composer-row">
           <div className="composer-icons">
@@ -2042,6 +2165,18 @@ export function Composer({
                 },
               } } : {})}
             />
+            <button
+              type="button"
+              className="composer-prompts-btn"
+              aria-haspopup="listbox"
+              aria-expanded={promptsOpen}
+              title="Saved prompts (Ctrl/Cmd+P)"
+              disabled={disabled}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => { if (promptsOpen) closePrompts(); else openPrompts(); }}
+            >
+              Prompts
+            </button>
             {/* An outside chat's permissions, where Desktop can change them (the chat look); else the agent's own modes. */}
             {parity && outsideControls?.permission !== undefined && <OutsidePermissionChoices {...outsideControls.permission} />}
             {modeSetInComposer && (
