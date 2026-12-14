@@ -1025,7 +1025,7 @@ export function Composer({
   useEffect(() => {
     if (promptsOpen) promptSearchRef.current?.focus({ preventScroll: true });
   }, [promptsOpen]);
-  useEffect(() => { setPromptsOpen(false); }, [draftKey, disabled]);
+  useEffect(() => { setPromptsOpen(false); }, [draftKey]);
   const pluginStatus = useSyncExternalStore(
     subscribePluginStatus,
     pluginStatusSnapshot,
@@ -2076,7 +2076,10 @@ export function Composer({
               aria-label="Search saved prompts"
               onChange={(event) => { setPromptQuery(event.target.value); setPromptIndex(0); }}
               onBlur={(event) => {
-                if (!event.currentTarget.parentElement?.contains(event.relatedTarget as Node | null)) {
+                // Focus lost to nowhere (the window itself) keeps the list;
+                // focus moving to another control closes it.
+                const next = event.relatedTarget as Node | null;
+                if (next !== null && !event.currentTarget.parentElement?.contains(next)) {
                   setPromptsOpen(false);
                 }
               }}
