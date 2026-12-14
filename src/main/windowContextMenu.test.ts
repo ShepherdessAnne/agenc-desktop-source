@@ -46,10 +46,21 @@ describe("desktop native context menu", () => {
     expect(actions.addWord).toHaveBeenCalledWith("teh");
   });
 
+  it("uses Chromium’s reported misspelling even when its context-menu flag is false", () => {
+    const actions = fixture();
+    const linuxContext = { ...example, spellcheckEnabled: false };
+    const items = windowContextMenuItems(linuxContext, actions);
+    click(items, "the");
+    click(items, "Add to Dictionary");
+    expect(actions.replace).toHaveBeenCalledWith("the");
+    expect(actions.addWord).toHaveBeenCalledWith("teh");
+    expect(windowContextMenuItems(linuxContext, { ...actions, spellcheck: false })
+      .map(item => item.label)).not.toContain("Add to Dictionary");
+  });
+
   it("keeps editing commands without spellcheck or in password fields", () => {
     for (const items of [
       windowContextMenuItems(example, { ...fixture(), spellcheck: false }),
-      windowContextMenuItems({ ...example, spellcheckEnabled: false }, fixture()),
       windowContextMenuItems({ ...example, formControlType: "input-password" }, fixture()),
     ]) {
       expect(items.flatMap(item => item.label ?? [])).toEqual(["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]);

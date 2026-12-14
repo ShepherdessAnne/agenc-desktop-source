@@ -54,7 +54,8 @@ export function windowContextMenuItems(params: Context, actions: Actions): MenuI
 
   if (params.isEditable) {
     const word = params.misspelledWord;
-    if (actions.spellcheck && params.spellcheckEnabled && word && params.formControlType !== "input-password") {
+    // Electron 33 on Linux can report a misspelling with params.spellcheckEnabled false.
+    if (actions.spellcheck && word && params.formControlType !== "input-password") {
       const suggestions = [...new Set(params.dictionarySuggestions)].filter(Boolean).slice(0, 5);
       addGroup([
         ...suggestions.map(suggestion => ({ label: suggestion, click: () => actions.replace(suggestion) })),
