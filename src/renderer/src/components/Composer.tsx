@@ -997,6 +997,7 @@ export function Composer({
     setMention(null);
     setPromptQuery("");
     setPromptIndex(0);
+    setPromptsDraftKey(draftKey);
     setPromptsOpen(true);
   };
   const closePrompts = (refocus = true): void => {
@@ -1025,7 +1026,10 @@ export function Composer({
   useEffect(() => {
     if (promptsOpen) promptSearchRef.current?.focus({ preventScroll: true });
   }, [promptsOpen]);
-  useEffect(() => { setPromptsOpen(false); }, [draftKey]);
+  // The list belongs to the draft it opened over: a chat switch closes
+  // it, without an effect that a flickering draft key could trip.
+  const [promptsDraftKey, setPromptsDraftKey] = useState<string | undefined>(undefined);
+  const promptsShown = promptsOpen && promptsDraftKey === draftKey;
   const pluginStatus = useSyncExternalStore(
     subscribePluginStatus,
     pluginStatusSnapshot,
@@ -1821,7 +1825,7 @@ export function Composer({
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
       && event.key.toLowerCase() === "p") {
       event.preventDefault();
-      if (promptsOpen) closePrompts();
+      if (promptsShown) closePrompts();
       else openPrompts();
       return;
     }
@@ -2065,7 +2069,7 @@ export function Composer({
             ))}
           </div>
         )}
-        {promptsOpen && (
+        {promptsShown && (
           <div className="add-menu composer-mention-menu composer-prompts-menu" role="listbox" aria-label="Saved prompts">
             <input
               ref={promptSearchRef}
@@ -2172,11 +2176,11 @@ export function Composer({
               type="button"
               className="composer-prompts-btn"
               aria-haspopup="listbox"
-              aria-expanded={promptsOpen}
+              aria-expanded={promptsShown}
               title="Saved prompts (Ctrl/Cmd+P)"
               disabled={disabled}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => { if (promptsOpen) closePrompts(); else openPrompts(); }}
+              onClick={() => { if (promptsShown) closePrompts(); else openPrompts(); }}
             >
               Prompts
             </button>
