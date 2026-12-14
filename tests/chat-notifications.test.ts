@@ -43,3 +43,12 @@ it("does not alert twice for a daemon result followed by its error", () => {
   expect(read({ ...ids, kind: "turn-error", message: "Failed" })).toBeUndefined();
   expect(read({ ...ids, operationId: "two", kind: "turn-error", message: "Failed" })?.body).toBe("Stopped: Failed");
 });
+
+it("deduplicates an outside-provider error before its result, across interleaved chats", () => {
+  const read = createChatNoticeReader();
+  const ids = { sessionId: "alpha", operationId: "one" };
+  const result = { stopReason: "errored", exitCode: 1, finalMessage: "" } as const;
+  expect(read({ ...ids, kind: "turn-error", message: "Failed" })?.body).toBe("Stopped: Failed");
+  expect(read({ ...ids, sessionId: "beta", kind: "turn-result", result })?.body).toBe("Stopped: errored");
+  expect(read({ ...ids, kind: "turn-result", result })).toBeUndefined();
+});

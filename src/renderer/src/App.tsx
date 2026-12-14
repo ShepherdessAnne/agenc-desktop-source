@@ -141,6 +141,7 @@ import { useRoutineNotifications } from "./components/routines/useRoutineNotific
 import { mayAutoTrustSession } from "./components/routines/routineSessionPolicy.js";
 import { projectTrustNotice } from "./projectTrustNotice.js";
 import { activeSessionPermission } from "../../shared/sessionPermission.js";
+import { countAttentionSessions } from "./sidebarActivity.js";
 import { createChatNoticeReader } from "./chatNotifications.js";
 import type { Routine, RoutineRun } from "../../shared/routines.js";
 import {
@@ -2149,7 +2150,7 @@ export function App({
       const notification = new Notification(title || "New chat", { body: notice.body });
       notification.onclick = () => {
         notification.close();
-        void window.agenc.focusChat?.();
+        void window.agenc.focusChat?.().catch(() => {});
         openNoticeRef.current?.(notice.sessionId, notice.pendingId);
       };
     });
@@ -5122,6 +5123,20 @@ export function App({
       return next;
     });
   }, [delegationJobs]);
+  const attentionNow: Record<string, "input" | "done"> = {};
+  for (const [sessionId] of Object.entries(state.unseenDone)) {
+    if (!delegationJobs.some(job => job.childSessionId === sessionId)) attentionNow[sessionId] = "done";
+  }
+  for (const pending of [...state.permissions, ...state.elicitations]) {
+    if (view !== "main" || pending.sessionId !== state.activeSessionId) {
+      attentionNow[pending.sessionId] = "input";
+    }
+  }
+  const attentionSessions = stableRecord(attentionSessionsRef, attentionNow);
+  const badgeCount = settings.appIconCount && settings.notifications
+    ? countAttentionSessions(visibleSessions, attentionSessions)
+    : 0;
+  useEffect(() => { void window.agenc.setChatBadge?.(badgeCount).catch(() => {}); }, [badgeCount]);
   // A job card's Open: the job's own chat (delegation, timeline switch on).
   useEffect(() => {
     if (!timelineEnabled()) return;
@@ -5619,18 +5634,7 @@ export function App({
   const activeElicitation = state.elicitations.find(
     (elicitation) => elicitation.sessionId === state.activeSessionId,
   );
-  const attentionNow: Record<string, "input" | "done"> = {};
-  for (const [sessionId] of Object.entries(state.unseenDone)) {
-    if (!delegationJobs.some(job => job.childSessionId === sessionId)) attentionNow[sessionId] = "done";
-  }
-  for (const pending of [...state.permissions, ...state.elicitations]) {
-    if (timelineEnabled() || pending.sessionId !== state.activeSessionId) {
-      attentionNow[pending.sessionId] = "input";
-    }
-  }
-  const attentionSessions = stableRecord(attentionSessionsRef, attentionNow);
-  const badgeCount = settings.appIconCount ? Object.keys(attentionSessions).length : 0;
-  useEffect(() => { void window.agenc.setChatBadge?.(badgeCount); }, [badgeCount]);
+
 
   // The ACTIVE session's chip reflects ITS provider and model, not the
   // global defaults for future sessions. The stored model wins: it is the

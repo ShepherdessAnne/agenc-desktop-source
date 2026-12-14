@@ -24,15 +24,21 @@ export function chatNotice(event: IpcEvent) {
   return undefined;
 }
 
-// The daemon can emit a result followed by a diagnostic error for the same turn.
+// Some providers emit the error first, and events from different chats can interleave.
 export function createChatNoticeReader() {
-  let lastResult: { sessionId: string; operationId: string } | undefined;
+  const notifiedTurns = new Set<string>();
   return (event: IpcEvent) => {
-    if (event.kind === "turn-result" && event.operationId) {
-      lastResult = { sessionId: event.sessionId, operationId: event.operationId };
-    } else if (event.kind === "turn-error" && lastResult
-      && lastResult.sessionId === event.sessionId && lastResult.operationId === event.operationId) {
-      return undefined;
+    if (event.kind === "turn-result" || event.kind === "turn-error") {
+      const turnId = event.operationId ?? event.turnId ?? event.clientMessageId;
+      if (turnId !== undefined) {
+        const key = JSON.stringify([event.sessionId, turnId]);
+        if (notifiedTurns.has(key)) return undefined;
+        notifiedTurns.add(key);
+        if (notifiedTurns.size > 128) {
+          const oldest = notifiedTurns.values().next();
+          if (!oldest.done) notifiedTurns.delete(oldest.value);
+        }
+      }
     }
     return chatNotice(event);
   };
