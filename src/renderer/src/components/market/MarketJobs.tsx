@@ -41,7 +41,7 @@ import { reviewPayers, reviewShortfall, reviewTotal, useFundingScope, type Revie
 import { sellerTurnDownView } from "./sellerTurnDown.js";
 import { decisionOffered, decisionTermsWords, unsentDecision } from "./unsentDecision.js";
 import { ReviewNeedsMoney } from "./ReviewNeedsMoney.js";
-import { ActionError, Stars, add, openWebAddress, paymentLabel, useAction } from "./parts.js";
+import { ActionError, MarketSelect, Stars, add, openWebAddress, paymentLabel, useAction } from "./parts.js";
 import { DeliveryAddresses, DeliveryText } from "./DeliveryText.js";
 import { approveAndPayLabel } from "./plainWords.js";
 import { approveBlocked, CHECKING_FILES, TERMS_UNREAD } from "./approveBlocked.js";
@@ -292,6 +292,27 @@ export function statusLabel(job: JobView, now: number = Date.now()): string {
     if (job.result != null) return "refunded";
   }
   return STATUS_LABEL[job.status];
+}
+
+/** Buyer job statuses in the order a job moves through them, for the filter's choices. */
+export const BUYER_JOB_STATUSES: readonly JobView["status"][] = [
+  "needs_approval", "starting", "waiting", "working", "changes_requested", "delivered",
+  "in_review", "paid", "refunded", "declined", "problem", "failed",
+];
+
+/**
+ * Whether a loaded buyer job matches the local search and status filter.
+ * The search matches the title as shown (and as written) or the task
+ * address, case-insensitively; a job with no task address yet simply has
+ * no address to match. An empty search and "all" match everything.
+ */
+export function buyerJobMatches(job: Pick<JobView, "title" | "task" | "status">, query: string, status: string): boolean {
+  if (status !== "all" && job.status !== status) return false;
+  const needle = query.trim().toLowerCase();
+  if (needle === "") return true;
+  return jobTitle(job.title).toLowerCase().includes(needle)
+    || job.title.toLowerCase().includes(needle)
+    || (job.task ?? "").toLowerCase().includes(needle);
 }
 
 /** A turned-down delivery the person may still dispute waits for them, like a delivery to look at. */
@@ -604,9 +625,11 @@ function useDeliveryKey(job: JobView, quote: ReviewQuote | null | undefined) {
   return row + "#" + known.version;
 }
 
-function JobRow({ scope, job, stale, features, agentName, focused, onFocused, refresh, recheckJobs, walletNames, payers = [], workAsks }: {
+function JobRow({ scope, job, stale, hidden = false, features, agentName, focused, onFocused, refresh, recheckJobs, walletNames, payers = [], workAsks }: {
   readonly scope?: string;
   readonly stale?: boolean;
+  /** Filtered out of the buyer list: the row stays mounted, so an open delivery and its review state survive filtering. */
+  readonly hidden?: boolean;
   features: readonly string[];
   /** The worker cards waiting for the person: a held job's Submit card says its result is ready. */
   readonly workAsks?: readonly WorkerQuote[];
@@ -946,7 +969,7 @@ function JobRow({ scope, job, stale, features, agentName, focused, onFocused, re
     ? `Without an answer, the wallet asks for changes from ${whenWords(quote.fileChangeAt)}.` : jobStatusText(seen);
 
   return (
-    <li className={`market-job${open ? " open" : ""}`} ref={row}>
+    <li className={`market-job${open ? " open" : ""}`} hidden={hidden} ref={row}>
       <button type="button" className={reviewRowWarning(seen, now) ? "market-job-row market-warn" : "market-job-row"} aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
         <span className={`market-status market-status-${statusTone(seen, now)}`}>{statusLabel(seen, now)}</span>
         <span className="market-job-main">
@@ -1205,6 +1228,42 @@ export function MarketJobs({ selectedTask, data, role, onRole, focusJobId, onFoc
   const names = new Map(data.overview.agents.map((agent: AgentView) => [agent.id, agent.name]));
   const walletNames = walletNamesOf(data.overview);
   const payers = reviewPayers(data.overview);
+  // The buyer list's local filter: search and status over the jobs already
+  // loaded here. Rows are hidden, never unmounted or reordered, so filtering
+  // cannot close an open delivery, reset a review, or change an action or a
+  // price; Clear shows the loaded jobs again in their original order.
+  const [jobQuery, setJobQuery] = useState("");
+  const [jobStatus, setJobStatus] = useState("all");
+  const filterActive = jobQuery.trim() !== "" || jobStatus !== "all";
+  const clearFilter = useCallback(() => { setJobQuery(""); setJobStatus("all"); }, []);
+  // A job another screen asks to show is shown, even if the filter hid it.
+  useEffect(() => { if (focusJobId !== null) clearFilter(); }, [focusJobId, clearFilter]);
+  const shownJobs = role === "buying" ? jobs.filter((job) => buyerJobMatches(job, jobQuery, jobStatus)).length : jobs.length;
+  const filterBar = role === "buying" && jobs.length > 0 ? (
+    <div className="market-jobs-filter">
+      <div className="market-search market-jobs-search">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.6" />
+          <path d="m10.5 10.5 3.2 3.2" />
+        </svg>
+        <input type="search" aria-label="Search jobs you paid for" placeholder="Search by title or task address"
+          value={jobQuery} spellCheck={false} autoComplete="off" onChange={(event) => setJobQuery(event.target.value)} />
+      </div>
+      <MarketSelect ariaLabel="Filter jobs by status" value={jobStatus} onChange={setJobStatus}
+        options={[{ value: "all", label: "All statuses" },
+          // Only the statuses the loaded jobs are in, plus the chosen one:
+          // a job can move out of it (delivered, then paid) while filtered.
+          ...BUYER_JOB_STATUSES
+            .filter((status) => status === jobStatus || jobs.some((job) => job.status === status))
+            .map((status) => ({ value: status, label: STATUS_LABEL[status] }))]} />
+      <button type="button" className="market-button" disabled={!filterActive} onClick={clearFilter}>Clear</button>
+      <p className="market-muted market-jobs-filter-scope" role="status">
+        {filterActive
+          ? `Showing ${shownJobs} of ${jobs.length} loaded ${jobs.length === 1 ? "job" : "jobs"}. The search covers only the jobs already loaded here, by title or task address.`
+          : `Searches only the ${jobs.length} ${jobs.length === 1 ? "job" : "jobs"} already loaded here, by title or task address.`}
+      </p>
+    </div>
+  ) : null;
   const list = jobs.length === 0 && data.jobsStale ? (
     <p className="market-muted" role="status">Waiting for the job list.</p>
   ) : jobs.length === 0 ? (
@@ -1221,13 +1280,23 @@ export function MarketJobs({ selectedTask, data, role, onRole, focusJobId, onFoc
       )}
     </div>
   ) : (
-    <ul className="market-jobs">
-      {jobs.map((job) => (
-        <JobRow scope={scope} features={data.overview.capabilities ?? []} key={JSON.stringify([scope, job.id])} job={job}
-          stale={data.jobsStale || data.staleJobIds?.has(job.id)} agentName={names.get(job.agentId) ?? null} walletNames={walletNames}
-          focused={job.id === focusJobId} onFocused={onFocused} refresh={refresh} recheckJobs={data.recheckJobs} payers={payers} workAsks={data.workAsks} />
-      ))}
-    </ul>
+    <>
+      {filterBar}
+      {role === "buying" && filterActive && shownJobs === 0 && (
+        <div className="market-empty">
+          <p>No loaded job matches that search and status.</p>
+          <button type="button" className="market-button" onClick={clearFilter}>Clear the search and status</button>
+        </div>
+      )}
+      <ul className="market-jobs" hidden={role === "buying" && filterActive && shownJobs === 0}>
+        {jobs.map((job) => (
+          <JobRow scope={scope} features={data.overview.capabilities ?? []} key={JSON.stringify([scope, job.id])} job={job}
+            hidden={role === "buying" && !buyerJobMatches(job, jobQuery, jobStatus)}
+            stale={data.jobsStale || data.staleJobIds?.has(job.id)} agentName={names.get(job.agentId) ?? null} walletNames={walletNames}
+            focused={job.id === focusJobId} onFocused={onFocused} refresh={refresh} recheckJobs={data.recheckJobs} payers={payers} workAsks={data.workAsks} />
+        ))}
+      </ul>
+    </>
   );
   return (
     <section className="market-section market-section-first" aria-labelledby="market-jobs-title">
