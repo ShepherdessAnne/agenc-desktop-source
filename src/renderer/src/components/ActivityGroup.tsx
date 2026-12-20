@@ -8,7 +8,7 @@
 
 import { marketStepLabel, marketToolOf } from "../marketStepWords.js";
 import { failedStep } from "../marketExpectedNo.js";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { activityVerb, unansweredResult } from "../activityWords.js";
 import { delegateAgentLabel, isDelegateAgent } from "../../../shared/delegation.js";
@@ -216,6 +216,81 @@ export type ActivityEntry =
   | { readonly kind: "tool"; readonly item: ToolItem }
   | { readonly kind: "note"; readonly id: string; readonly text: string };
 
+/**
+ * Whether an expanded group offers "Show failures only": a folded pile
+ * (small piles of two or fewer never fold, and stay unchanged) that
+ * contains at least one failed step. No new size threshold is invented;
+ * the existing fold boundary is the short/long line.
+ */
+export function failuresToggleVisible(toolCount: number, failedCount: number): boolean {
+  return toolCount > 2 && failedCount > 0;
+}
+
+/**
+ * The entries an expanded group shows. Failures-only keeps the failed
+ * tool rows (the existing failedStep classification, so a Market tool's
+ * expected "no" is not a failure) in their original order and identity;
+ * All returns every entry untouched, notes included, in original order.
+ * Filtering only hides rows: it never reruns a tool.
+ */
+export function visibleActivityEntries(
+  entries: readonly ActivityEntry[],
+  failuresOnly: boolean,
+): readonly ActivityEntry[] {
+  if (!failuresOnly) return entries;
+  return entries.filter(
+    (entry) => entry.kind === "tool" && failedStep(entry.item),
+  );
+}
+
+/**
+ * Failures-only state for one group. If a live update leaves no failed
+ * steps, the filter falls back to All at once and the state resets, so a
+ * failure that arrives later finds the toggle off, not still filtering.
+ * Each group calls this itself, so groups never filter one another.
+ */
+export function useFailuresOnly(
+  failedCount: number,
+): readonly [boolean, (value: boolean) => void] {
+  const [failuresOnly, setFailuresOnly] = useState(false);
+  useEffect(() => {
+    if (failedCount === 0 && failuresOnly) setFailuresOnly(false);
+  }, [failedCount, failuresOnly]);
+  return [failuresOnly && failedCount > 0, setFailuresOnly];
+}
+
+/**
+ * All / Show failures only, as two native buttons: Tab reaches them,
+ * Enter and Space press them, and aria-pressed says which is in force.
+ * Pressing one only flips the filter; no tool is ever rerun.
+ */
+export function FailuresOnlyToggle({
+  failuresOnly,
+  onChange,
+}: {
+  readonly failuresOnly: boolean;
+  readonly onChange: (value: boolean) => void;
+}): ReactNode {
+  return (
+    <div className="ag-failures-toggle" role="group" aria-label="Activity steps">
+      <button
+        type="button"
+        aria-pressed={!failuresOnly}
+        onClick={() => onChange(false)}
+      >
+        All
+      </button>
+      <button
+        type="button"
+        aria-pressed={failuresOnly}
+        onClick={() => onChange(true)}
+      >
+        Show failures only
+      </button>
+    </div>
+  );
+}
+
 /** "Read · 34 steps" when one verb runs the show, else "34 steps". */
 function groupSummary(tools: readonly ToolItem[]): string {
   const steps = `${tools.length} step${tools.length === 1 ? "" : "s"}`;
@@ -242,6 +317,8 @@ export function ActivityGroup({
       entry.kind === "tool",
     )
     .map((entry) => entry.item);
+  const failed = tools.filter((tool) => failedStep(tool)).length;
+  const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
   // Small piles never fold: two bars ARE the compact form.
   if (tools.length <= 2) {
     return (
@@ -252,10 +329,14 @@ export function ActivityGroup({
       </div>
     );
   }
-  const failed = tools.filter((tool) => failedStep(tool)).length;
   return (
     <div className="ag-steps">
-      <button className="ag-fold-head" onClick={() => setOpen((value) => !value)}>
+      <button
+        type="button"
+        className="ag-fold-head"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
         <Chevron open={open} />
         <span className="ag-fold-label">{groupSummary(tools)}</span>
         {failed > 0 && (
@@ -264,8 +345,11 @@ export function ActivityGroup({
           </span>
         )}
       </button>
+      {open && failuresToggleVisible(tools.length, failed) && (
+        <FailuresOnlyToggle failuresOnly={failuresOnly} onChange={setFailuresOnly} />
+      )}
       {open &&
-        entries.map((entry) =>
+        visibleActivityEntries(entries, failuresOnly).map((entry) =>
           entry.kind === "tool" ? (
             <StepRow key={entry.item.id} item={entry.item} />
           ) : (

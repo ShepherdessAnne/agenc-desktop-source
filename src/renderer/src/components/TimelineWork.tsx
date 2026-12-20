@@ -22,7 +22,14 @@ import {
 } from "../timeline.js";
 import type { ChangesPart, ChatTurn, ChildPart, MediaPart, PlanPart, ReasoningPart, StepPart } from "../turnModel.js";
 import { ChildRow } from "./timeline/ChildCard.js";
-import { Chevron, StepRow, stepLabel } from "./ActivityGroup.js";
+import {
+  Chevron,
+  FailuresOnlyToggle,
+  StepRow,
+  failuresToggleVisible,
+  stepLabel,
+  useFailuresOnly,
+} from "./ActivityGroup.js";
 import { ChangesCard, type LoadFileDiff } from "./timeline/ChangesCard.js";
 import { CommandOutput } from "./timeline/CommandOutput.js";
 import { DisplayAttachment } from "./DisplayAttachment.js";
@@ -37,6 +44,25 @@ import { JobCard } from "./timeline/JobCard.js";
 /** The calls of these steps, a sub-agent's own call included. */
 function toolsOf(steps: readonly TimelineStep[]): readonly ToolItem[] {
   return steps.flatMap((step) => (step.kind === "tool" || (step.kind === "child" && step.item !== undefined) ? [step.item!] : []));
+}
+
+/**
+ * The steps an expanded fold or group shows. Failures-only keeps the
+ * failed tool steps (the existing failedStep classification, a
+ * sub-agent's own call included) in their original order and identity;
+ * All returns every step untouched, notes included, in original order.
+ * Filtering only hides rows: it never reruns a tool.
+ */
+export function visibleTimelineSteps(
+  steps: readonly TimelineStep[],
+  failuresOnly: boolean,
+): readonly TimelineStep[] {
+  if (!failuresOnly) return steps;
+  return steps.filter((step) => {
+    const item =
+      step.kind === "tool" || step.kind === "child" ? step.item : undefined;
+    return item !== undefined && failedStep(item);
+  });
 }
 
 /** Sub-agents the stream reported without a call of the parent's (Codex's): counted as agents the turn ran. */
@@ -303,6 +329,7 @@ export const WorkFold = memo(function WorkFold({
   const [open, setOpen] = useState(false);
   const tools = toolsOf(fold.steps);
   const failed = failedCount(tools);
+  const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
   const summary = stepSummary(tools, verbOf, agentsWithoutCall(fold.steps));
   return (
     <div className={`tl-fold${open ? " open" : ""}`} data-timeline="fold">
@@ -317,7 +344,12 @@ export const WorkFold = memo(function WorkFold({
         {failed > 0 && <span className="tl-work-head-fails">{failed} failed</span>}
         <Chevron open={open} />
       </button>
-      <Collapse open={open}><StepList cwd={cwd} sessionId={sessionId} steps={fold.steps} format={formatDuration} onOpenChild={onOpenChild} /></Collapse>
+      <Collapse open={open}>
+        {failuresToggleVisible(tools.length, failed) && (
+          <FailuresOnlyToggle failuresOnly={failuresOnly} onChange={setFailuresOnly} />
+        )}
+        <StepList cwd={cwd} sessionId={sessionId} steps={visibleTimelineSteps(fold.steps, failuresOnly)} format={formatDuration} onOpenChild={onOpenChild} />
+      </Collapse>
     </div>
   );
 });
@@ -371,6 +403,7 @@ export function WorkGroup({
   const finished = tools.filter((tool) => tool !== running);
   const summary = stepSummary(finished, verbOf, agentsWithoutCall(group.steps));
   const failed = failedCount(tools);
+  const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
   const live = running !== undefined ? timelineStepTitle(running) : undefined;
   // A live line that only says the step's verb ("Working") is what the turn's ticker already says right
   // under it (product decision, 2026-11-18: "2 times working"), so it is left out; a specific one ("Running npm test") stays.
@@ -392,7 +425,12 @@ export function WorkGroup({
         {failed > 0 && <span className="tl-work-head-fails">{failed} failed</span>}
         <Chevron open={open} />
       </button>
-      <Collapse open={open}><StepList cwd={cwd} sessionId={sessionId} steps={group.steps} onOpenChild={onOpenChild} {...(formatDuration !== undefined ? { format: formatDuration } : {})} /></Collapse>
+      <Collapse open={open}>
+        {failuresToggleVisible(tools.length, failed) && (
+          <FailuresOnlyToggle failuresOnly={failuresOnly} onChange={setFailuresOnly} />
+        )}
+        <StepList cwd={cwd} sessionId={sessionId} steps={visibleTimelineSteps(group.steps, failuresOnly)} onOpenChild={onOpenChild} {...(formatDuration !== undefined ? { format: formatDuration } : {})} />
+      </Collapse>
       {/* Keyed by its text: each new step fades in over the last one. */}
       {!open && running !== undefined && liveSays !== undefined && summary.length > 0 && (
         <div className="tl-live" key={running.id}>
