@@ -29,7 +29,7 @@ import {
   visibleActivityEntries,
   type ActivityEntry,
 } from "./ActivityGroup.js";
-import { WorkFold, WorkGroup, visibleTimelineSteps } from "./TimelineWork.js";
+import { StepList, WorkFold, WorkGroup, visibleTimelineSteps } from "./TimelineWork.js";
 
 function tool(
   id: string,
@@ -294,6 +294,17 @@ describe("Failures only in a long activity group", () => {
 });
 
 describe("Failures only in the timeline fold and live group", () => {
+  it("keeps the first row red after a successful retry in a two-tool timeline", () => {
+    const steps: TimelineStep[] = [
+      { kind: "tool", id: "s-1", item: tool("t-1", "Bash", "failed", "npm test") },
+      { kind: "tool", id: "s-2", item: tool("t-2", "Bash", "ok", "npm test") },
+    ];
+    const html = renderToStaticMarkup(createElement(StepList, { steps, cwd: "/repo" }));
+    expect(html).toContain('class="ag-step done err"');
+    expect(html).not.toContain("Retried successfully");
+    expect(html).not.toContain("ag-step done retried");
+  });
+
   function steps(): TimelineStep[] {
     return [
       { kind: "tool", id: "s-1", item: tool("t-701", "Bash", "failed") },
@@ -460,6 +471,7 @@ it.skipIf(process.platform !== "linux")(
               step(tool('t-r3', 'ok', 'npm run build')),
               step(tool('t-r4', 'ok', 'ls src')),
             ];
+            const short = () => [step(tool('t-1', 'failed', 'npm test')), step(tool('t-2', 'ok', 'npm test'))];
             const mixed = () => [...retry(), step(tool('t-r5', 'failed', 'npm run lint'))];
             const resolved = () => [...mixed(), step(tool('t-r6', 'ok', 'npm run lint'))];
             const activityMixed = () => mixed().map((entry) => entry.kind === 'tool'
@@ -471,6 +483,8 @@ it.skipIf(process.platform !== "linux")(
             const root = createRoot(document.getElementById('root'));
             function render() {
               flushSync(() => root.render(<>
+                <div data-case="fold-short"><WorkFold fold={{ kind: 'fold', id: 'fold-short', durationMs: 60000, steps: short() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
+                <div data-case="group-short"><WorkGroup group={{ kind: 'group', id: 'group-short', live: true, steps: short() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
                 <div data-case="fold-retry"><WorkFold fold={{ kind: 'fold', id: 'fold-retry', durationMs: 60000, steps: retry() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
                 <div data-case="fold-mixed"><WorkFold fold={{ kind: 'fold', id: 'fold-mixed', durationMs: 60000, steps: mixed() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
                 <div data-case="group-live"><WorkGroup group={{ kind: 'group', id: 'group-live', live: true, steps: groupSteps }} formatDuration={formatDuration} verbOf={verbOf} /></div>
@@ -599,6 +613,12 @@ it.skipIf(process.platform !== "linux")(
         });
       });
       const result = JSON.parse(output.split("FAILURES_RESULT:")[1]!.trim());
+
+      for (const name of ["fold-short", "group-short"]) {
+        const short = result.expanded.cases[name];
+        expect(short.rows[0]).toMatchObject({ err: true, status: null });
+        expect(short.toggle).toEqual([]);
+      }
 
       // Retry-only fold, expanded: no badge, no toggle, and the
       // superseded failed row is still there under All, note in place —

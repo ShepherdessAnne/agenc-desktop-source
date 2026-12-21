@@ -46,6 +46,11 @@ function toolsOf(steps: readonly TimelineStep[]): readonly ToolItem[] {
   return steps.flatMap((step) => (step.kind === "tool" || (step.kind === "child" && step.item !== undefined) ? [step.item!] : []));
 }
 
+/** Keep the original error rows for groups of at most two tools. */
+function timelineRetries(tools: readonly ToolItem[]): ReadonlySet<ToolItem> {
+  return tools.length > 2 ? retriedSuccessfullyTools(tools) : new Set<ToolItem>();
+}
+
 /**
  * The steps an expanded fold or group shows. Failures-only keeps exactly
  * the unresolved failed steps (unresolvedFailedTools, a sub-agent's own
@@ -157,7 +162,7 @@ export function StepList({ steps, format, cwd, sessionId, onOpenChild, retriedSu
   /** Opens a sub-agent's timeline. */
   readonly onOpenChild?: OpenChild | undefined;
   /**
-   * Superseded attempts of the whole group (retriedSuccessfullyTools),
+   * Superseded attempts of the whole long group,
    * computed by the fold/group over its unfiltered steps so All and
    * failures-only agree. Without it the list reads its own steps.
    * Those rows render neutral with "Retried successfully"; red stays
@@ -165,7 +170,7 @@ export function StepList({ steps, format, cwd, sessionId, onOpenChild, retriedSu
    */
   readonly retriedSuccessfully?: ReadonlySet<ToolItem> | undefined;
 }): ReactNode {
-  const retried = retriedSuccessfully ?? retriedSuccessfullyTools(toolsOf(steps));
+  const retried = retriedSuccessfully ?? timelineRetries(toolsOf(steps));
   return (
     <div className="tl-work-steps">
       {steps.map((step) => {
@@ -345,7 +350,7 @@ export const WorkFold = memo(function WorkFold({
         )}
       </div>
       <Collapse open={open}>
-        <StepList cwd={cwd} sessionId={sessionId} steps={visibleTimelineSteps(fold.steps, failuresOnly)} format={formatDuration} onOpenChild={onOpenChild} retriedSuccessfully={retriedSuccessfullyTools(tools)} />
+        <StepList cwd={cwd} sessionId={sessionId} steps={visibleTimelineSteps(fold.steps, failuresOnly)} format={formatDuration} onOpenChild={onOpenChild} retriedSuccessfully={timelineRetries(tools)} />
       </Collapse>
     </div>
   );
@@ -431,7 +436,7 @@ export function WorkGroup({
         )}
       </div>
       <Collapse open={open}>
-        <StepList cwd={cwd} sessionId={sessionId} steps={visibleTimelineSteps(group.steps, failuresOnly)} onOpenChild={onOpenChild} retriedSuccessfully={retriedSuccessfullyTools(tools)} {...(formatDuration !== undefined ? { format: formatDuration } : {})} />
+        <StepList cwd={cwd} sessionId={sessionId} steps={visibleTimelineSteps(group.steps, failuresOnly)} onOpenChild={onOpenChild} retriedSuccessfully={timelineRetries(tools)} {...(formatDuration !== undefined ? { format: formatDuration } : {})} />
       </Collapse>
       {/* Keyed by its text: each new step fades in over the last one. */}
       {!open && running !== undefined && liveSays !== undefined && summary.length > 0 && (
