@@ -1,10 +1,13 @@
 /**
- * Token-activity dashboard, embedded in Settings → Profile: a 365-day
- * canvas chart of daily spend with a today marker and per-day tooltip,
- * this-month header, summary metrics, searchable Provider/Model filters
- * (portalled menus) and an Activity/Burn toggle. Token counts come from
- * the local ledger. Every colour comes from the app's theme tokens so light,
- * dark and glass all hold.
+ * Token-activity dashboard, embedded in Settings → Profile: a canvas
+ * chart of daily spend over a selectable date range (7 / 30 / 365 days
+ * ending today, or a custom range inside the last 365 days) with a today
+ * marker and per-day tooltip, this-month header, summary metrics,
+ * searchable Provider/Model filters (portalled menus) and an
+ * Activity/Burn toggle. The chart, the data table and the copied CSV all
+ * read the same `rows` for the selected range, so they cannot disagree.
+ * Token counts come from the local ledger. Every colour comes from the
+ * app's theme tokens so light, dark and glass all hold.
  */
 
 import { ownValue } from "../../../shared/ownValue.js";
@@ -49,8 +52,29 @@ function cssVar(name: string): string {
     .trim();
 }
 
-/** Calendar days in the chart window: a rolling year ending today. */
+/** Calendar days in the longest chart window: a rolling year ending today. */
 export const ACTIVITY_WINDOW_DAYS = 365;
+
+/** Preset range lengths, in calendar days ending today (today included). */
+export const ACTIVITY_RANGE_PRESETS = [7, 30, 365] as const;
+export type ActivityRangePreset = (typeof ACTIVITY_RANGE_PRESETS)[number];
+
+/** A custom range by local day key (`YYYY-MM-DD`), both ends included. */
+export interface ActivityDateRange {
+  readonly startKey: string;
+  readonly endKey: string;
+}
+
+/** What the range control can select: a preset length or a custom range. */
+export type ActivityRange = ActivityRangePreset | ActivityDateRange;
+
+/** A range resolved against `now`: concrete local days, both included. */
+export interface ResolvedActivityRange extends ActivityDateRange {
+  readonly start: Date;
+  readonly end: Date;
+  /** Calendar days in the range, both ends included. */
+  readonly days: number;
+}
 export function activityCanvasSize(width: number, height: number, dpr: number) {
   const scale = Math.max(1, dpr || 1);
   return { pixelWidth: Math.round(width * scale), pixelHeight: Math.round(height * scale), cssWidth: width, cssHeight: height, scale };
@@ -63,6 +87,60 @@ export function activityAxisTicks(max: number, height: number) {
 /** Local calendar day, the same key the ledger writes in usageLocal.ts. */
 export function activityDayKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Parse a `YYYY-MM-DD` day key as a local calendar day, or null when it is
+ * not a real date. Built from local components (never `new Date(key)`,
+ * which parses as UTC) and round-tripped through the key so overflow
+ * dates like 2026-02-30 are rejected instead of rolling into March.
+ */
+export function parseActivityDayKey(key: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+  if (match === null) return null;
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return activityDayKey(date) === key ? date : null;
+}
+
+/** Local midnight `offset` calendar days from `date` (DST-safe: the
+ *  constructor normalises month/year overflow and keeps local midnight
+ *  on 23- and 25-hour days alike). */
+function addCalendarDays(date: Date, offset: number): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset);
+}
+
+/**
+ * Resolve a selected range against `now`. Presets end today and count
+ * back inclusively (7 = today and the six days before it). A custom
+ * range is normalised rather than rejected: reversed ends are swapped,
+ * unparseable ends fall back to today / 29 days before it, and the whole
+ * range is clamped inside the rolling 365-day window the ledger view
+ * covers, so the chart, table and CSV always describe real local days.
+ */
+export function resolveActivityRange(
+  range: ActivityRange,
+  now: Date = new Date(),
+): ResolvedActivityRange {
+  const today = addCalendarDays(now, 0);
+  const earliest = addCalendarDays(today, -(ACTIVITY_WINDOW_DAYS - 1));
+  let start: Date;
+  let end: Date;
+  if (typeof range === "number") {
+    end = today;
+    start = addCalendarDays(today, -(range - 1));
+  } else {
+    end = parseActivityDayKey(range.endKey) ?? today;
+    start = parseActivityDayKey(range.startKey) ?? addCalendarDays(end, -29);
+    if (start > end) [start, end] = [end, start];
+    if (end > today) end = today;
+    if (start < earliest) start = earliest;
+    if (start > end) start = end;
+  }
+  // Count calendar days by walking local midnights; a millisecond
+  // difference would miscount across a DST transition.
+  let days = 0;
+  for (let day = start; day <= end; day = addCalendarDays(day, 1)) days += 1;
+  return { start, end, days, startKey: activityDayKey(start), endKey: activityDayKey(end) };
 }
 
 export function activityDimension(
@@ -97,20 +175,24 @@ export function activityCostLabel(cost: number, costKnown: boolean, costEstimate
 }
 
 /**
- * One row per calendar day of the rolling window ending on `now`, zeros
- * included so an empty day still owns a slot in the chart. Days are keyed
- * by local date exactly as the ledger writes them.
+ * One row per calendar day of the selected range (the rolling 365 days
+ * ending on `now` by default), zeros included so an empty day still owns
+ * a slot in the chart. Days are keyed by local date exactly as the
+ * ledger writes them, and walked by local calendar day so DST and
+ * month/year edges each yield exactly one row.
  */
 export function buildActivityRows(
   days: readonly DayBucket[],
   filter: Filter,
   now: Date = new Date(),
+  range: ActivityRange = ACTIVITY_WINDOW_DAYS,
 ): readonly DayRow[] {
+  const resolved = resolveActivityRange(range, now);
   const byDate = new Map<string, DayBucket>();
   for (const day of days) byDate.set(day.date, day);
   const out: DayRow[] = [];
-  for (let offset = ACTIVITY_WINDOW_DAYS - 1; offset >= 0; offset -= 1) {
-    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
+  for (let index = 0; index < resolved.days; index += 1) {
+    const date = addCalendarDays(resolved.start, index);
     const key = activityDayKey(date);
     const bucket = byDate.get(key);
     if (bucket === undefined) {
@@ -183,7 +265,8 @@ export function activityStats(rows: readonly DayRow[], now: Date = new Date()): 
       month.output += row.output;
     }
   }
-  const today = rows[rows.length - 1];
+  // Today by key, not by position: a custom range may end before today.
+  const today = rows.find((row) => row.key === activityDayKey(now));
   return {
     total,
     cost,
@@ -195,6 +278,26 @@ export function activityStats(rows: readonly DayRow[], now: Date = new Date()): 
     month,
     monthPrefix,
   };
+}
+
+/**
+ * The CSV for exactly the rows on screen: one line per row of the
+ * selected range, in the same order as the chart and the data table,
+ * with the burn view's running total when that view is active.
+ */
+export function activityCsv(
+  rows: readonly DayRow[],
+  view: "activity" | "burn",
+): string {
+  let cumulative = 0;
+  const lines = rows.map((row) => {
+    cumulative += row.tokens;
+    return `${row.key},${row.tokens}${view === "burn" ? `,${cumulative}` : ""},${Math.round(row.input)},${Math.round(row.output)},${row.turns},${row.costKnown ? row.cost : ""},${row.costEstimated === true}`;
+  });
+  return [
+    `Date,Tokens${view === "burn" ? ",Cumulative" : ""},Input,Output,Turns,Cost USD,Cost estimated`,
+    ...lines,
+  ].join("\r\n");
 }
 
 /** Space left between neighbouring bars when the slot is wide enough. */
@@ -461,6 +564,11 @@ export function TokenActivityDashboard({ previewDays }: {
   }, [previewDays]);
   const [filter, setFilter] = useState<Filter>({ provider: null, model: null });
   const [view, setView] = useState<"activity" | "burn">("activity");
+  const [range, setRange] = useState<ActivityRange>(ACTIVITY_WINDOW_DAYS);
+  const [custom, setCustom] = useState<ActivityDateRange>(() => {
+    const resolved = resolveActivityRange(30);
+    return { startKey: resolved.startKey, endKey: resolved.endKey };
+  });
   const [hover, setHover] = useState<number | null>(null);
   const hoverRef = useRef<number | null>(null);
   hoverRef.current = hover;
@@ -475,9 +583,31 @@ export function TokenActivityDashboard({ previewDays }: {
     readonly row: DayRow;
   } | null>(null);
 
-  // Rolling 365 days ending today, every day present (zeros included).
-  const rows: readonly DayRow[] = useMemo(() => buildActivityRows(days, filter), [days, filter]);
-  const stats = useMemo(() => activityStats(rows), [rows]);
+  // The selected range, every day present (zeros included). Chart, data
+  // table, CSV and the range metrics all read these rows.
+  const rows: readonly DayRow[] = useMemo(
+    () => buildActivityRows(days, filter, new Date(), range),
+    [days, filter, range],
+  );
+  // The this-month header and the today metric are not range metrics: a
+  // 7-day range crossing a month edge must not truncate the month, so
+  // they always read the full rolling year.
+  const yearRows: readonly DayRow[] = useMemo(
+    () => (range === ACTIVITY_WINDOW_DAYS ? rows : buildActivityRows(days, filter)),
+    [days, filter, range, rows],
+  );
+  const stats = useMemo(() => {
+    const rangeStats = activityStats(rows);
+    const yearStats = yearRows === rows ? rangeStats : activityStats(yearRows);
+    return { ...rangeStats, month: yearStats.month, today: yearStats.today };
+  }, [rows, yearRows]);
+  const rangeLabel =
+    typeof range === "number"
+      ? range === ACTIVITY_WINDOW_DAYS
+        ? "12 mo"
+        : `${range} days`
+      : `${rows.length} days`;
+  const rangeTitle = `${rows.length} day telemetry · ${rows[0]?.key ?? ""} – ${rows[rows.length - 1]?.key ?? ""}`;
   const cumulativeTotals = useMemo(() => { let sum = 0; return rows.map(row => (sum += row.tokens)); }, [rows]);
 
   const dims = useMemo(() => {
@@ -573,7 +703,7 @@ export function TokenActivityDashboard({ previewDays }: {
         for (const bar of layout.bars) {
           if (bar.height <= 0) continue;
           ctx.fillStyle = accent;
-          ctx.globalAlpha = bar.index === hoverRef.current || bar.index === todayIndex ? 1 : .55;
+          ctx.globalAlpha = bar.index === hoverRef.current || (bar.index === todayIndex && rows[todayIndex]?.key === activityDayKey(new Date())) ? 1 : .55;
           ctx.fillRect(left + bar.x, bottom - bar.height, bar.width, bar.height);
         }
         ctx.globalAlpha = 1;
@@ -612,11 +742,28 @@ export function TokenActivityDashboard({ previewDays }: {
 
   const monthMarks = useMemo(() => {
     const marks: { readonly left: number; readonly label: string }[] = [];
+    const plotWidth = Math.max(0, chartWidth - 51);
+    const at = (index: number): number =>
+      43 + (rows.length > 1 ? (plotWidth * index) / (rows.length - 1) : plotWidth / 2);
+    if (rows.length <= 31) {
+      // A short range has at most one month boundary; label its actual
+      // first, middle and last days instead.
+      const picks = [...new Set([0, Math.floor((rows.length - 1) / 2), rows.length - 1])];
+      for (const index of picks) {
+        const row = rows[index];
+        if (row === undefined) continue;
+        marks.push({
+          left: at(index),
+          label: row.date.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+        });
+      }
+      return marks;
+    }
     rows.forEach((row, index) => {
       if (row.date.getDate() !== 1) return;
       if (chartWidth < 480 && row.date.getMonth() % 2 !== 0) return;
       marks.push({
-        left: 43 + (Math.max(0, chartWidth - 51) * index / (rows.length - 1)),
+        left: at(index),
         label: row.date.toLocaleString(undefined, { month: "short" }),
       });
     });
@@ -659,7 +806,7 @@ export function TokenActivityDashboard({ previewDays }: {
   };
 
   const copyActivityCsv = async (): Promise<void> => {
-    const csv = [`Date,Tokens${view === "burn" ? ",Cumulative" : ""},Input,Output,Turns,Cost USD,Cost estimated`, ...rows.map((row, index) => `${row.key},${row.tokens}${view === "burn" ? `,${cumulativeTotals[index]}` : ""},${Math.round(row.input)},${Math.round(row.output)},${row.turns},${row.costKnown ? row.cost : ""},${row.costEstimated === true}`)].join("\r\n");
+    const csv = activityCsv(rows, view);
     try {
       if (window.agenc) await window.agenc.clipboardWrite(csv);
       else await navigator.clipboard.writeText(csv);
@@ -676,7 +823,7 @@ export function TokenActivityDashboard({ previewDays }: {
             ? cumulativeTotals[hover ?? 0] ?? 0
             : hoverRow.tokens,
         )}`
-      : `${rows[todayIndex]?.date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) ?? ""} · ${formatCount(stats.today)}`;
+      : `${rows[todayIndex]?.date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) ?? ""} · ${formatCount(rows[todayIndex]?.tokens ?? 0)}`;
 
   const filterLabel =
     filter.model !== null
@@ -702,6 +849,72 @@ export function TokenActivityDashboard({ previewDays }: {
             emptyHint="No models recorded for this filter"
           />
         </div>
+        <div className="tka-toggle" role="group" aria-label="Date range">
+          {ACTIVITY_RANGE_PRESETS.map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              className={`tka-toggle-btn${range === preset ? " active" : ""}`}
+              aria-pressed={range === preset}
+              aria-label={`Last ${preset} days`}
+              onClick={() => {
+                setRange(preset);
+                setHover(null);
+                setTip(null);
+              }}
+            >
+              {preset}D
+            </button>
+          ))}
+          <button
+            type="button"
+            className={`tka-toggle-btn${typeof range !== "number" ? " active" : ""}`}
+            aria-pressed={typeof range !== "number"}
+            onClick={() => {
+              setRange(custom);
+              setHover(null);
+              setTip(null);
+            }}
+          >
+            Custom
+          </button>
+        </div>
+        {typeof range !== "number" && (
+          <div className="tka-range-inputs">
+            <label>
+              From
+              <input
+                type="date"
+                value={custom.startKey}
+                min={resolveActivityRange(ACTIVITY_WINDOW_DAYS).startKey}
+                max={custom.endKey}
+                onChange={(event) => {
+                  const next = { ...custom, startKey: event.target.value };
+                  setCustom(next);
+                  if (parseActivityDayKey(next.startKey) !== null) setRange(next);
+                  setHover(null);
+                  setTip(null);
+                }}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                value={custom.endKey}
+                min={custom.startKey}
+                max={activityDayKey(new Date())}
+                onChange={(event) => {
+                  const next = { ...custom, endKey: event.target.value };
+                  setCustom(next);
+                  if (parseActivityDayKey(next.endKey) !== null) setRange(next);
+                  setHover(null);
+                  setTip(null);
+                }}
+              />
+            </label>
+          </div>
+        )}
         <div className="tka-toggle" role="group" aria-label="Chart mode">
           <button
             type="button"
@@ -750,11 +963,11 @@ export function TokenActivityDashboard({ previewDays }: {
       <div className="tka-metrics">
         <div className="tka-metric">
           <strong>{formatCount(stats.total)}</strong>
-          <span>12 mo</span>
+          <span>{rangeLabel}</span>
         </div>
         <div
           className="tka-metric"
-          title={`Average per calendar day over the last ${ACTIVITY_WINDOW_DAYS} days`}
+          title={`Average per calendar day over the last ${rows.length} days`}
         >
           <strong>{formatCount(Math.round(stats.dailyAvg))}</strong>
           <span>daily avg</span>
@@ -777,7 +990,7 @@ export function TokenActivityDashboard({ previewDays }: {
         <div className="tka-chart-topline">
           <div className="tka-chart-title">
             <span className="tka-dot" />
-            <span>365 day telemetry · {filterLabel}</span>
+            <span>{rangeTitle} · {filterLabel}</span>
           </div>
           <div className="tka-chart-value">{hoverValue}</div>
           <div className="tka-chart-actions"><button type="button" aria-pressed={showData} onClick={() => setShowData(value => !value)}>Data</button><button type="button" onClick={() => void copyActivityCsv()}>{copied ? "Copied" : "Copy CSV"}</button></div>
@@ -788,7 +1001,7 @@ export function TokenActivityDashboard({ previewDays }: {
             className="tka-canvas"
             role="img"
             tabIndex={0}
-            aria-label={view === "burn" ? "Cumulative token burn over the last 12 months" : "Daily token activity over the last 12 months"}
+            aria-label={view === "burn" ? `Cumulative token burn, ${rangeTitle}` : `Daily token activity, ${rangeTitle}`}
             onPointerMove={handlePointer}
             onKeyDown={handleChartKey}
             onPointerLeave={() => {
@@ -796,9 +1009,9 @@ export function TokenActivityDashboard({ previewDays }: {
               setTip(null);
             }}
           />
-          {chartWidth > 0 && <div
+          {chartWidth > 0 && rows[todayIndex]?.key === activityDayKey(new Date()) && <div
             className="tka-today"
-            style={{ left: 43 + Math.max(0, chartWidth - 51) * todayIndex / (rows.length - 1) }}
+            style={{ left: 43 + Math.max(0, chartWidth - 51) * todayIndex / Math.max(1, rows.length - 1) }}
           />}
           {stats.total === 0 && <div className="tka-chart-empty">No token activity in this period</div>}
           {tip !== null && (
