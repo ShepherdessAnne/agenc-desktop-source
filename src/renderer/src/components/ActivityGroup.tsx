@@ -183,7 +183,7 @@ export function StepRow({
    * (retriedSuccessfullyTools). It stays visible and inspectable in
    * place, in neutral text with its status said outright; red is
    * reserved for failures still standing, so the rows that read as
-   * failed always match the group's "N failed" count.
+   * failed always match the expanded group's "N failed" count.
    */
   readonly retriedSuccessfully?: boolean;
 }): ReactNode {
@@ -239,11 +239,14 @@ function lastChainedCommand(command: string): string | undefined {
  * The unresolved failures of a group: failedStep rows that no later
  * settled success of the same command (same working directory, chained
  * final command included) superseded. This one set is the meaning of
- * "failed" everywhere it is shown: the header badge counts it, the
- * toggle is offered only when it is non-empty, and failures-only shows
- * exactly its rows. A superseded failed attempt stays visible under
- * All, in its original place; it is history, not a failure still
- * standing, so it never appears under failures-only.
+ * "failed" in the expanded group: the expanded header badge counts
+ * it, the toggle is offered only when it is non-empty, and
+ * failures-only shows exactly its rows. A superseded failed attempt
+ * stays visible under All, in its original place; it is history, not
+ * a failure still standing, so it never appears under failures-only.
+ * The one exception is ActivityGroup's closed summary, which keeps
+ * the original collapsed behavior the buyer asked to preserve: it
+ * counts every failedStep row, superseded attempts included.
  */
 export function unresolvedFailedTools(
   tools: readonly ToolItem[],
@@ -272,8 +275,8 @@ export function unresolvedFailedTools(
  * unresolvedFailedTools among failed rows. Under All they stay visible
  * in their original place, in neutral text with an explicit "Retried
  * successfully" status and their command/output still inspectable;
- * red is reserved for the unresolved rows the badge counts, so two
- * red rows never sit beside a "1 failed" badge. They never appear
+ * red is reserved for the unresolved rows the expanded badge counts,
+ * so two red rows never sit beside a "1 failed" badge. They never appear
  * under failures-only and never offer the toggle by themselves.
  */
 export function retriedSuccessfullyTools(
@@ -407,6 +410,12 @@ export function ActivityGroup({
     )
     .map((entry) => entry.item);
   const failed = unresolvedFailedTools(tools).size;
+  // Closed, the summary is the original one: every failedStep row
+  // counts, superseded attempts included. Expanded, the badge counts
+  // the unresolved set the red rows, toggle, and filter read.
+  const badgeFailed = open
+    ? failed
+    : tools.filter((tool) => failedStep(tool)).length;
   const retried = retriedSuccessfullyTools(tools);
   const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
   // Small piles never fold: two bars ARE the compact form. Short
@@ -436,9 +445,9 @@ export function ActivityGroup({
         >
           <Chevron open={open} />
           <span className="ag-fold-label">{groupSummary(tools)}</span>
-          {failed > 0 && (
+          {badgeFailed > 0 && (
             <span className="ag-fold-fails">
-              {failed} failed
+              {badgeFailed} failed
             </span>
           )}
         </button>

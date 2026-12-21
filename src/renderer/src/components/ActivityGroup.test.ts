@@ -5,7 +5,8 @@
  * with their identity and read red; a superseded attempt stays visible
  * under All in neutral text with an explicit "Retried successfully"
  * status (details still inspectable), so the red rows match the
- * badge. All brings the intervening notes back in theirs, a Market
+ * expanded badge; ActivityGroup's closed summary keeps the original
+ * raw failed count. All brings the intervening notes back in theirs, a Market
  * tool's expected "no" is not a failure, short groups are unchanged,
  * retry-only groups offer no toggle, and a live update that leaves no
  * failures falls back to All. Synthetic data only; the toggle flips a
@@ -204,12 +205,14 @@ describe("Failures only in a long activity group", () => {
     expect(html).not.toContain("Failures only");
   });
 
-  it("closed summary counts unresolved failures, matching the badge and filter", () => {
-    // Baseline counted every failed row in the closed summary. Now
-    // the closed "N failed" is the unresolved set — the same set
-    // the expanded badge, toggle eligibility, red rows, and the
-    // failures-only view read — while All still preserves every
-    // failed row, superseded attempts included, in place.
+  it("closed summary keeps the original raw failed count", () => {
+    // The buyer asked to keep the original collapsed summary: closed,
+    // "N failed" counts every failedStep row, superseded attempts
+    // included, exactly as the baseline did. The unresolved set
+    // governs only the expanded group — its badge, toggle
+    // eligibility, red rows, and the failures-only view (the mounted
+    // ActivityGroup case below shows the badge switching on expand) —
+    // while All preserves every failed row in place either way.
     const entries: ActivityEntry[] = [
       { kind: "tool", item: tool("t-621", "Bash", "failed", "npm test") },
       note("n-711", "Retrying the suite"),
@@ -221,11 +224,11 @@ describe("Failures only in a long activity group", () => {
       createElement(ActivityGroup, { entries, liveNote: "Running the last check" }),
     );
     expect(html).toContain("4 steps");
-    expect(html).toContain("1 failed");
-    expect(html).not.toContain("2 failed");
+    expect(html).toContain("2 failed");
+    expect(html).not.toContain("1 failed");
     expect(html).toContain("Running the last check");
     // All preserves both failed rows; failures-only is the one
-    // unresolved row the closed count names.
+    // unresolved row the expanded badge names.
     expect(entryIds(visibleActivityEntries(entries, false))).toEqual([
       "t-621", "n-711", "t-622", "t-623", "t-624",
     ]);
@@ -416,7 +419,9 @@ describe("unresolved failures: badge, toggle and filter read one set", () => {
  * still inspectable; a mixed fold shows exactly one red row beside its
  * "1 failed" badge, one labeled toggle beside the count in the header
  * as a sibling outside the fold trigger, and failures-only rows that
- * agree with the badge; Enter on the focused toggle filters the live
+ * agree with the badge; an ActivityGroup's closed badge keeps the
+ * original raw count and switches to the unresolved count expanded;
+ * Enter on the focused toggle filters the live
  * group; and a live update that resolves the last failure removes the
  * toggle, restores All, and hands focus to the group head instead of
  * the page body.
@@ -440,6 +445,7 @@ it.skipIf(process.platform !== "linux")(
             import { createRoot } from 'react-dom/client';
             import { flushSync } from 'react-dom';
             import { WorkFold, WorkGroup } from './src/renderer/src/components/TimelineWork.tsx';
+            import { ActivityGroup } from './src/renderer/src/components/ActivityGroup.tsx';
             import './src/renderer/styles.css';
             const tool = (id, outcome, command) => ({
               kind: 'tool', id, requestId: 'request-' + id, toolName: 'Bash',
@@ -456,6 +462,9 @@ it.skipIf(process.platform !== "linux")(
             ];
             const mixed = () => [...retry(), step(tool('t-r5', 'failed', 'npm run lint'))];
             const resolved = () => [...mixed(), step(tool('t-r6', 'ok', 'npm run lint'))];
+            const activityMixed = () => mixed().map((entry) => entry.kind === 'tool'
+              ? { kind: 'tool', item: entry.item }
+              : { kind: 'note', id: entry.id, text: entry.text });
             const verbOf = () => 'working';
             const formatDuration = (ms) => Math.round(ms / 1000) + 's';
             let groupSteps = mixed();
@@ -465,12 +474,13 @@ it.skipIf(process.platform !== "linux")(
                 <div data-case="fold-retry"><WorkFold fold={{ kind: 'fold', id: 'fold-retry', durationMs: 60000, steps: retry() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
                 <div data-case="fold-mixed"><WorkFold fold={{ kind: 'fold', id: 'fold-mixed', durationMs: 60000, steps: mixed() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
                 <div data-case="group-live"><WorkGroup group={{ kind: 'group', id: 'group-live', live: true, steps: groupSteps }} formatDuration={formatDuration} verbOf={verbOf} /></div>
+                <div data-case="activity-mixed"><ActivityGroup entries={activityMixed()} /></div>
               </>));
             }
             function snapshot() {
               const cases = {};
               for (const node of document.querySelectorAll('[data-case]')) {
-                const badge = node.querySelector('.tl-work-head-fails');
+                const badge = node.querySelector('.tl-work-head-fails, .ag-fold-fails');
                 const toggleEl = node.querySelector('.ag-failures-toggle');
                 cases[node.dataset.case] = {
                   badge: badge?.textContent ?? null,
@@ -492,7 +502,7 @@ it.skipIf(process.platform !== "linux")(
                     color: getComputedStyle(row.querySelector('.ag-step-head')).color,
                     detail: row.querySelector('.ag-step-detail')?.textContent ?? null,
                   })),
-                  notes: [...node.querySelectorAll('.tl-note')].map((n) => n.textContent),
+                  notes: [...node.querySelectorAll('.tl-note, .ag-note')].map((n) => n.textContent),
                 };
               }
               const active = document.activeElement;
@@ -536,6 +546,7 @@ it.skipIf(process.platform !== "linux")(
             await win.loadFile(process.env.FAILURES_HTML);
             const run = async (code) => { const value = await win.webContents.executeJavaScript(code); await tick(); return win.webContents.executeJavaScript('window.fixture.snapshot()'); };
             const expanded = await run('document.querySelectorAll(".tl-work-head").forEach((b) => b.click()); window.fixture.snapshot()');
+            const activityExpanded = await run('document.querySelector("[data-case=activity-mixed] .ag-fold-head").click(); window.fixture.snapshot()');
             const inspected = await run('document.querySelector("[data-case=fold-retry] .ag-step.retried .ag-step-head").click(); window.fixture.snapshot()');
             const mixedFiltered = await run('document.querySelector("[data-case=fold-mixed] .ag-failures-toggle").click(); window.fixture.snapshot()');
             const focused = await run('document.querySelector("[data-case=fold-mixed] .ag-failures-toggle").click(); document.querySelector("[data-case=group-live] .ag-failures-toggle").focus(); window.fixture.snapshot()');
@@ -546,7 +557,7 @@ it.skipIf(process.platform !== "linux")(
             await tick();
             const entered = await run('window.fixture.snapshot()');
             const liveResolved = await run('window.fixture.resolveGroup(); window.fixture.snapshot()');
-            const result = { expanded, inspected, mixedFiltered, focused, entered, liveResolved };
+            const result = { expanded, activityExpanded, inspected, mixedFiltered, focused, entered, liveResolved };
             await new Promise((done) => process.stdout.write('FAILURES_RESULT:' + JSON.stringify(result) + '\n', done));
           } catch (error) {
             process.stderr.write(String(error.stack || error) + '\n');
@@ -629,6 +640,26 @@ it.skipIf(process.platform !== "linux")(
       expect(mixedAll.toggleInHeader).toBe(true);
       expect(mixedAll.toggleOutsideTrigger).toBe(true);
       expect(mixedAll.badgeBeforeToggle).toBe(true);
+
+      // ActivityGroup keeps the original collapsed summary: closed,
+      // its badge counts every failed row (the superseded npm test
+      // attempt plus the unresolved lint run); expanded, the badge
+      // counts the unresolved set beside exactly one red row, the
+      // superseded attempt neutral, toggle beside the count.
+      const activityClosed = result.expanded.cases["activity-mixed"];
+      expect(activityClosed.badge).toBe("2 failed");
+      expect(activityClosed.toggle).toEqual([]);
+      expect(activityClosed.labels).toEqual([]);
+      const activityOpen = result.activityExpanded.cases["activity-mixed"];
+      expect(activityOpen.badge).toBe("1 failed");
+      expect(activityOpen.rows.filter((row: { err: boolean }) => row.err)).toHaveLength(1);
+      expect(activityOpen.rows.find((row: { err: boolean }) => row.err).label).toBe("Ran npm run lint");
+      expect(activityOpen.rows[0]).toMatchObject({
+        label: "Ran npm test", status: "Retried successfully", err: false,
+      });
+      expect(activityOpen.notes).toEqual(["Retrying the suite"]);
+      expect(activityOpen.toggle).toEqual([{ text: "Failures only", pressed: "false" }]);
+      expect(activityOpen.badgeBeforeToggle).toBe(true);
 
       // Failures-only shows that one unresolved row — not the
       // superseded attempt beside it — and the toggle's selected
