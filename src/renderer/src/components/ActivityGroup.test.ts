@@ -1,10 +1,15 @@
 /**
- * "Show failures only" in an expanded activity group: the failed rows
- * stay in their original order with their identity, All brings the
- * intervening notes back in theirs, a Market tool's expected "no" is
- * not a failure, short groups are unchanged, and a live update that
- * leaves no failures falls back to All. Synthetic data only; the toggle
- * flips a filter and never reruns a tool.
+ * The "Failures only" toggle in an expanded activity group: one labeled
+ * toggle beside the failure count in the header, a sibling outside the
+ * fold trigger. Unresolved failed rows stay in their original order
+ * with their identity and read red; a superseded attempt stays visible
+ * under All in neutral text with an explicit "Retried successfully"
+ * status (details still inspectable), so the red rows match the
+ * badge. All brings the intervening notes back in theirs, a Market
+ * tool's expected "no" is not a failure, short groups are unchanged,
+ * retry-only groups offer no toggle, and a live update that leaves no
+ * failures falls back to All. Synthetic data only; the toggle flips a
+ * filter and never reruns a tool.
  */
 import { describe, expect, it, vi } from "vitest";
 
@@ -16,7 +21,9 @@ import type { TimelineStep } from "../timeline.js";
 import {
   ActivityGroup,
   FailuresOnlyToggle,
+  StepRow,
   failuresToggleVisible,
+  retriedSuccessfullyTools,
   unresolvedFailedTools,
   visibleActivityEntries,
   type ActivityEntry,
@@ -79,7 +86,7 @@ function mixedGroup(): ActivityEntry[] {
   ];
 }
 
-describe("Show failures only in a long activity group", () => {
+describe("Failures only in a long activity group", () => {
   it("keeps failed rows in original order and identity, hiding notes and answered steps", () => {
     const entries = mixedGroup();
     const visible = visibleActivityEntries(entries, true);
@@ -173,7 +180,7 @@ describe("Show failures only in a long activity group", () => {
         ] as ActivityEntry[],
       }),
     );
-    expect(html).not.toContain("Show failures only");
+    expect(html).not.toContain("Failures only");
     expect(html).not.toContain("ag-fold-head");
     expect(html).toContain("ag-step");
   });
@@ -190,30 +197,53 @@ describe("Show failures only in a long activity group", () => {
     expect(html).toContain("8 steps");
     expect(html).toContain("2 failed");
     expect(html).toContain("Running the last check");
-    expect(html).not.toContain("Show failures only");
+    expect(html).not.toContain("Failures only");
     expect(html).toContain('aria-expanded="false"');
   });
 
-  it("the toggle is two native keyboard buttons that only flip the filter", () => {
-    // Pressing them (click and Enter, and focus surviving a live update
-    // that removes the toggle) is covered mounted below; no tool runner
-    // is in reach of this component, so nothing can be rerun.
+  it("the toggle is one labeled native keyboard button with a persistent selected state", () => {
+    // Pressing it (click and Enter, pressing again back to All, and
+    // focus surviving a live update that removes the toggle) is covered
+    // mounted below; no tool runner is in reach of this component, so
+    // nothing can be rerun.
     const onChange = vi.fn();
-    const html = renderToStaticMarkup(
+    const selected = renderToStaticMarkup(
       createElement(FailuresOnlyToggle, { failuresOnly: true, onChange }),
     );
-    expect(html).toContain('role="group"');
-    expect(html).toContain('aria-label="Activity steps"');
-    // Native buttons: Tab reaches them, Enter and Space press them.
-    expect(html.match(/<button type="button"/g)).toHaveLength(2);
-    expect(html).not.toContain("tabindex");
-    expect(html).toContain('aria-pressed="false">All</button>');
-    expect(html).toContain('aria-pressed="true">Show failures only</button>');
+    // One native button: Tab reaches it, Enter and Space press it, and
+    // aria-pressed carries the selected state while filtering.
+    expect(selected.match(/<button type="button"/g)).toHaveLength(1);
+    expect(selected).not.toContain("tabindex");
+    expect(selected).toContain('class="ag-failures-toggle"');
+    expect(selected).toContain('aria-pressed="true">Failures only</button>');
+    const unselected = renderToStaticMarkup(
+      createElement(FailuresOnlyToggle, { failuresOnly: false, onChange }),
+    );
+    expect(unselected).toContain('aria-pressed="false">Failures only</button>');
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("a superseded attempt renders neutral with its status; an unresolved row stays red", () => {
+    const superseded = renderToStaticMarkup(
+      createElement(StepRow, {
+        item: tool("t-s1", "Bash", "failed", "npm test"),
+        retriedSuccessfully: true,
+      }),
+    );
+    expect(superseded).toContain("Retried successfully");
+    expect(superseded).not.toContain("ag-step done err");
+    expect(superseded).toContain("ag-step done retried");
+    // Still inspectable: the row keeps its expand control.
+    expect(superseded).toContain("ag-chevron");
+    const unresolved = renderToStaticMarkup(
+      createElement(StepRow, { item: tool("t-s2", "Bash", "failed", "npm run lint") }),
+    );
+    expect(unresolved).toContain("ag-step done err");
+    expect(unresolved).not.toContain("Retried successfully");
   });
 });
 
-describe("Show failures only in the timeline fold and live group", () => {
+describe("Failures only in the timeline fold and live group", () => {
   function steps(): TimelineStep[] {
     return [
       { kind: "tool", id: "s-1", item: tool("t-701", "Bash", "failed") },
@@ -246,7 +276,7 @@ describe("Show failures only in the timeline fold and live group", () => {
     );
     expect(foldHtml).toContain("2 failed");
     expect(foldHtml).toContain('aria-expanded="false"');
-    expect(foldHtml).not.toContain("Show failures only");
+    expect(foldHtml).not.toContain("Failures only");
 
     const groupHtml = renderToStaticMarkup(
       createElement(WorkGroup, {
@@ -257,7 +287,7 @@ describe("Show failures only in the timeline fold and live group", () => {
     );
     expect(groupHtml).toContain("2 failed");
     expect(groupHtml).toContain('aria-expanded="false"');
-    expect(groupHtml).not.toContain("Show failures only");
+    expect(groupHtml).not.toContain("Failures only");
   });
 });
 
@@ -286,6 +316,9 @@ describe("unresolved failures: badge, toggle and filter read one set", () => {
     const steps = retrySteps();
     const tools = steps.flatMap((step) => (step.kind === "tool" ? [step.item] : []));
     expect(unresolvedFailedTools(tools).size).toBe(0);
+    // The superseded attempt is the retried set: neutral, status said
+    // outright, never counted and never offered a toggle.
+    expect([...retriedSuccessfullyTools(tools)].map((item) => item.id)).toEqual(["t-r1"]);
     expect(failuresToggleVisible(tools.length, unresolvedFailedTools(tools).size)).toBe(false);
     expect(visibleTimelineSteps(steps, true)).toEqual([]);
     expect(visibleTimelineSteps(steps, false).map((step) => step.id)).toEqual([
@@ -307,6 +340,9 @@ describe("unresolved failures: badge, toggle and filter read one set", () => {
     const tools = steps.flatMap((step) => (step.kind === "tool" ? [step.item] : []));
     const unresolved = unresolvedFailedTools(tools);
     expect([...unresolved].map((item) => item.id)).toEqual(["t-r5"]);
+    // Exactly one red row beside the "1 failed" badge: the superseded
+    // npm test attempt is the retried set, disjoint from unresolved.
+    expect([...retriedSuccessfullyTools(tools)].map((item) => item.id)).toEqual(["t-r1"]);
     expect(visibleTimelineSteps(steps, true).map((step) => step.id)).toEqual(["s-r6"]);
     expect(visibleTimelineSteps(steps, true)).toHaveLength(unresolved.size);
     // All still carries the superseded attempt and the note, in order.
@@ -329,10 +365,14 @@ describe("unresolved failures: badge, toggle and filter read one set", () => {
 /**
  * Mounted evidence (headless Electron, real WorkFold/WorkGroup): a
  * retry-only fold offers no toggle and no badge while its superseded
- * row stays in All; a mixed fold's badge and failures-only rows agree;
- * Enter on the focused toggle filters the live group; and a live update
- * that resolves the last failure removes the toggle, restores All, and
- * hands focus to the group head instead of the page body.
+ * row stays in All, neutral with "Retried successfully" and its details
+ * still inspectable; a mixed fold shows exactly one red row beside its
+ * "1 failed" badge, one labeled toggle beside the count in the header
+ * as a sibling outside the fold trigger, and failures-only rows that
+ * agree with the badge; Enter on the focused toggle filters the live
+ * group; and a live update that resolves the last failure removes the
+ * toggle, restores All, and hands focus to the group head instead of
+ * the page body.
  */
 it.skipIf(process.platform !== "linux")(
   "mounted WorkFold/WorkGroup: retry-only, mixed, keyboard and live-focus",
@@ -383,12 +423,28 @@ it.skipIf(process.platform !== "linux")(
             function snapshot() {
               const cases = {};
               for (const node of document.querySelectorAll('[data-case]')) {
+                const badge = node.querySelector('.tl-work-head-fails');
+                const toggleEl = node.querySelector('.ag-failures-toggle');
                 cases[node.dataset.case] = {
-                  badge: node.querySelector('.tl-work-head-fails')?.textContent ?? null,
-                  toggle: [...node.querySelectorAll('.ag-failures-toggle button')].map((b) => ({
+                  badge: badge?.textContent ?? null,
+                  toggle: [...node.querySelectorAll('.ag-failures-toggle')].map((b) => ({
                     text: b.textContent, pressed: b.getAttribute('aria-pressed'),
                   })),
+                  // Beside the count in the expanded header, a sibling
+                  // outside the fold trigger: same header row, badge
+                  // before it, never nested in the trigger button.
+                  toggleInHeader: toggleEl !== null && toggleEl.parentElement?.classList.contains('tl-work-header') === true,
+                  toggleOutsideTrigger: toggleEl !== null && toggleEl.closest('.tl-work-head') === null,
+                  badgeBeforeToggle: badge !== null && toggleEl !== null &&
+                    (badge.compareDocumentPosition(toggleEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
                   labels: [...node.querySelectorAll('.ag-step-label')].map((n) => n.textContent),
+                  rows: [...node.querySelectorAll('.ag-step')].map((row) => ({
+                    label: row.querySelector('.ag-step-label')?.textContent ?? null,
+                    status: row.querySelector('.ag-step-status')?.textContent ?? null,
+                    err: row.classList.contains('err'),
+                    color: getComputedStyle(row.querySelector('.ag-step-head')).color,
+                    detail: row.querySelector('.ag-step-detail')?.textContent ?? null,
+                  })),
                   notes: [...node.querySelectorAll('.tl-note')].map((n) => n.textContent),
                 };
               }
@@ -433,8 +489,9 @@ it.skipIf(process.platform !== "linux")(
             await win.loadFile(process.env.FAILURES_HTML);
             const run = async (code) => { const value = await win.webContents.executeJavaScript(code); await tick(); return win.webContents.executeJavaScript('window.fixture.snapshot()'); };
             const expanded = await run('document.querySelectorAll(".tl-work-head").forEach((b) => b.click()); window.fixture.snapshot()');
-            const mixedFiltered = await run('document.querySelector("[data-case=fold-mixed] .ag-failures-toggle button[aria-pressed=false]:last-child")?.click() ?? document.querySelectorAll("[data-case=fold-mixed] .ag-failures-toggle button")[1].click(); window.fixture.snapshot()');
-            const focused = await run('document.querySelectorAll("[data-case=fold-mixed] .ag-failures-toggle button")[0].click(); document.querySelectorAll("[data-case=group-live] .ag-failures-toggle button")[1].focus(); window.fixture.snapshot()');
+            const inspected = await run('document.querySelector("[data-case=fold-retry] .ag-step.retried .ag-step-head").click(); window.fixture.snapshot()');
+            const mixedFiltered = await run('document.querySelector("[data-case=fold-mixed] .ag-failures-toggle").click(); window.fixture.snapshot()');
+            const focused = await run('document.querySelector("[data-case=fold-mixed] .ag-failures-toggle").click(); document.querySelector("[data-case=group-live] .ag-failures-toggle").focus(); window.fixture.snapshot()');
             win.webContents.focus();
             win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
             win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
@@ -442,7 +499,7 @@ it.skipIf(process.platform !== "linux")(
             await tick();
             const entered = await run('window.fixture.snapshot()');
             const liveResolved = await run('window.fixture.resolveGroup(); window.fixture.snapshot()');
-            const result = { expanded, mixedFiltered, focused, entered, liveResolved };
+            const result = { expanded, inspected, mixedFiltered, focused, entered, liveResolved };
             await new Promise((done) => process.stdout.write('FAILURES_RESULT:' + JSON.stringify(result) + '\n', done));
           } catch (error) {
             process.stderr.write(String(error.stack || error) + '\n');
@@ -486,7 +543,8 @@ it.skipIf(process.platform !== "linux")(
       const result = JSON.parse(output.split("FAILURES_RESULT:")[1]!.trim());
 
       // Retry-only fold, expanded: no badge, no toggle, and the
-      // superseded failed row is still there under All, note in place.
+      // superseded failed row is still there under All, note in place —
+      // neutral text with its status, no red row anywhere.
       const retryCase = result.expanded.cases["fold-retry"];
       expect(retryCase.badge).toBeNull();
       expect(retryCase.toggle).toEqual([]);
@@ -494,28 +552,60 @@ it.skipIf(process.platform !== "linux")(
         "Ran npm test", "Ran npm test", "Ran npm run build", "Ran ls src",
       ]);
       expect(retryCase.notes).toEqual(["Retrying the suite"]);
+      expect(retryCase.rows[0]).toMatchObject({
+        label: "Ran npm test", status: "Retried successfully", err: false,
+      });
+      expect(retryCase.rows.every((row: { err: boolean }) => !row.err)).toBe(true);
+      // Neutral means the same computed color as an ordinary row.
+      expect(retryCase.rows[0].color).toBe(retryCase.rows[1].color);
+      // Its attempt details are still inspectable in place.
+      const inspectedRow = result.inspected.cases["fold-retry"].rows[0];
+      expect(inspectedRow.detail).toContain("npm test");
+      expect(inspectedRow.detail).toContain("exit 1");
 
-      // Mixed fold: badge says 1 failed, failures-only shows that one
-      // unresolved row — not the superseded attempt beside it.
-      expect(result.expanded.cases["fold-mixed"].badge).toBe("1 failed");
+      // Mixed fold under All: badge says 1 failed and exactly one row
+      // reads red — the unresolved lint run. The superseded npm test
+      // attempt is neutral with its status, not a second red row.
+      const mixedAll = result.expanded.cases["fold-mixed"];
+      expect(mixedAll.badge).toBe("1 failed");
+      expect(mixedAll.rows.filter((row: { err: boolean }) => row.err)).toHaveLength(1);
+      expect(mixedAll.rows.find((row: { err: boolean }) => row.err).label).toBe("Ran npm run lint");
+      expect(mixedAll.rows[0]).toMatchObject({
+        label: "Ran npm test", status: "Retried successfully", err: false,
+      });
+      expect(mixedAll.rows[0].color).not.toBe(
+        mixedAll.rows.find((row: { err: boolean }) => row.err).color,
+      );
+      // One labeled toggle, beside the count in the expanded header,
+      // a sibling outside the fold trigger.
+      expect(mixedAll.toggle).toEqual([{ text: "Failures only", pressed: "false" }]);
+      expect(mixedAll.toggleInHeader).toBe(true);
+      expect(mixedAll.toggleOutsideTrigger).toBe(true);
+      expect(mixedAll.badgeBeforeToggle).toBe(true);
+
+      // Failures-only shows that one unresolved row — not the
+      // superseded attempt beside it — and the toggle's selected
+      // state persists while filtering.
       const mixedCase = result.mixedFiltered.cases["fold-mixed"];
       expect(mixedCase.badge).toBe("1 failed");
       expect(mixedCase.labels).toEqual(["Ran npm run lint"]);
       expect(mixedCase.notes).toEqual([]);
-      expect(mixedCase.toggle).toEqual([
-        { text: "All", pressed: "false" },
-        { text: "Show failures only", pressed: "true" },
+      expect(mixedCase.toggle).toEqual([{ text: "Failures only", pressed: "true" }]);
+      // Pressing it again (the focused step's first click) returns to All.
+      expect(result.focused.cases["fold-mixed"].toggle).toEqual([
+        { text: "Failures only", pressed: "false" },
       ]);
+      expect(result.focused.cases["fold-mixed"].labels).toContain("Ran npm run build");
 
-      // Keyboard: focus lands on the live group's failures button and
-      // Enter alone filters it to the unresolved row.
+      // Keyboard: focus lands on the live group's toggle and Enter
+      // alone filters it to the unresolved row.
       expect(result.focused.active).toMatchObject({
-        text: "Show failures only", pressed: "false", case: "group-live",
+        text: "Failures only", pressed: "false", case: "group-live",
       });
       const enteredCase = result.entered.cases["group-live"];
       expect(enteredCase.labels).toEqual(["Ran npm run lint"]);
-      expect(enteredCase.toggle[1]).toEqual({ text: "Show failures only", pressed: "true" });
-      expect(result.entered.active).toMatchObject({ text: "Show failures only", pressed: "true" });
+      expect(enteredCase.toggle).toEqual([{ text: "Failures only", pressed: "true" }]);
+      expect(result.entered.active).toMatchObject({ text: "Failures only", pressed: "true" });
 
       // Live update resolves the last failure while that button holds
       // focus: toggle and badge go, All returns in original order, and

@@ -170,6 +170,7 @@ export function StepRow({
   call,
   time,
   windowDiff = false,
+  retriedSuccessfully = false,
 }: {
   readonly item: ToolItem;
   /** The Changes card identifies the source call by its position and the tool's own name. */
@@ -177,6 +178,14 @@ export function StepRow({
   /** Timeline: how long Core says the call took, already formatted. */
   readonly time?: string;
   readonly windowDiff?: boolean;
+  /**
+   * A failed attempt a later success of the same command superseded
+   * (retriedSuccessfullyTools). It stays visible and inspectable in
+   * place, in neutral text with its status said outright; red is
+   * reserved for failures still standing, so the rows that read as
+   * failed always match the group's "N failed" count.
+   */
+  readonly retriedSuccessfully?: boolean;
 }): ReactNode {
   const [open, setOpen] = useState(false);
   // The chat look: an edit step that only names its files has no command to show (not "$ notes.txt").
@@ -185,13 +194,14 @@ export function StepRow({
   const patch = patchOf(item, call?.tool);
   const expandable = call !== undefined || command !== null || output !== undefined || patch !== null;
   return (
-    <div className={`ag-step ${item.state}${failedStep(item) ? " err" : ""}`}>
+    <div className={`ag-step ${item.state}${failedStep(item) && !retriedSuccessfully ? " err" : ""}${retriedSuccessfully ? " retried" : ""}`}>
       <button
         className="ag-step-head"
         aria-expanded={call !== undefined ? open : undefined}
         onClick={() => expandable && setOpen((value) => !value)}
       >
         <span className="ag-step-label">{call?.label ?? stepLabel(item, windowDiff)}</span>
+        {retriedSuccessfully && <span className="ag-step-status">Retried successfully</span>}
         {time !== undefined && <span className="ag-step-time">{time}</span>}
         {expandable && <Chevron open={open} />}
       </button>
@@ -257,7 +267,26 @@ export function unresolvedFailedTools(
 }
 
 /**
- * Whether an expanded group offers "Show failures only": a folded pile
+ * The superseded attempts of a group: failedStep rows a later settled
+ * success of the same command superseded — the complement of
+ * unresolvedFailedTools among failed rows. Under All they stay visible
+ * in their original place, in neutral text with an explicit "Retried
+ * successfully" status and their command/output still inspectable;
+ * red is reserved for the unresolved rows the badge counts, so two
+ * red rows never sit beside a "1 failed" badge. They never appear
+ * under failures-only and never offer the toggle by themselves.
+ */
+export function retriedSuccessfullyTools(
+  tools: readonly ToolItem[],
+): ReadonlySet<ToolItem> {
+  const unresolved = unresolvedFailedTools(tools);
+  return new Set(
+    tools.filter((tool) => failedStep(tool) && !unresolved.has(tool)),
+  );
+}
+
+/**
+ * Whether an expanded group offers the "Failures only" toggle: a folded pile
  * (small piles of two or fewer never fold, and stay unchanged) that
  * contains at least one unresolved failed step. No new size threshold
  * is invented; the existing fold boundary is the short/long line.
@@ -305,9 +334,13 @@ export function useFailuresOnly(
 }
 
 /**
- * All / Show failures only, as two native buttons: Tab reaches them,
- * Enter and Space press them, and aria-pressed says which is in force.
- * Pressing one only flips the filter; no tool is ever rerun.
+ * One labeled "Failures only" toggle, beside the failure count in the
+ * expanded group's header and a sibling outside the fold trigger (never
+ * nested in it, so pressing it filters and never folds). A native
+ * button: Tab reaches it, Enter and Space press it, and aria-pressed
+ * plus its filled selected state persist while the filter is in force;
+ * pressing it again returns to All. It only flips the filter; no tool
+ * is ever rerun.
  */
 export function FailuresOnlyToggle({
   failuresOnly,
@@ -316,18 +349,18 @@ export function FailuresOnlyToggle({
   readonly failuresOnly: boolean;
   readonly onChange: (value: boolean) => void;
 }): ReactNode {
-  const group = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
   // A live update can leave no unresolved failures and take this toggle
-  // away while one of its buttons holds focus. Hand focus to the group's
-  // own head instead of dropping it on the page body, so keyboard place
-  // is kept where the person was working. Layout timing: the cleanup
-  // must run while the toggle is still in the tree and still focused;
-  // a passive cleanup runs after removal, when focus is already lost.
+  // away while it holds focus. Hand focus to the group's own head
+  // instead of dropping it on the page body, so keyboard place is kept
+  // where the person was working. Layout timing: the cleanup must run
+  // while the toggle is still in the tree and still focused; a passive
+  // cleanup runs after removal, when focus is already lost.
   useLayoutEffect(() => {
-    const node = group.current;
+    const node = toggle.current;
     return () => {
       if (node === null || typeof document === "undefined") return;
-      if (!node.contains(document.activeElement)) return;
+      if (document.activeElement !== node) return;
       node
         .closest(".tl-fold, .tl-group, .ag-steps")
         ?.querySelector<HTMLElement>(".tl-work-head, .ag-fold-head")
@@ -335,22 +368,15 @@ export function FailuresOnlyToggle({
     };
   }, []);
   return (
-    <div ref={group} className="ag-failures-toggle" role="group" aria-label="Activity steps">
-      <button
-        type="button"
-        aria-pressed={!failuresOnly}
-        onClick={() => onChange(false)}
-      >
-        All
-      </button>
-      <button
-        type="button"
-        aria-pressed={failuresOnly}
-        onClick={() => onChange(true)}
-      >
-        Show failures only
-      </button>
-    </div>
+    <button
+      ref={toggle}
+      type="button"
+      className="ag-failures-toggle"
+      aria-pressed={failuresOnly}
+      onClick={() => onChange(!failuresOnly)}
+    >
+      Failures only
+    </button>
   );
 }
 
@@ -381,40 +407,46 @@ export function ActivityGroup({
     )
     .map((entry) => entry.item);
   const failed = unresolvedFailedTools(tools).size;
+  const retried = retriedSuccessfullyTools(tools);
   const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
   // Small piles never fold: two bars ARE the compact form.
   if (tools.length <= 2) {
     return (
       <div className="ag-steps">
         {tools.map((item) => (
-          <StepRow key={item.id} item={item} />
+          <StepRow key={item.id} item={item} retriedSuccessfully={retried.has(item)} />
         ))}
       </div>
     );
   }
   return (
     <div className="ag-steps">
-      <button
-        type="button"
-        className="ag-fold-head"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <Chevron open={open} />
-        <span className="ag-fold-label">{groupSummary(tools)}</span>
-        {failed > 0 && (
-          <span className="ag-fold-fails">
-            {failed} failed
-          </span>
+      {/* Header row: the fold trigger, then — expanded, beside the
+          failure count — the Failures only toggle as its sibling,
+          outside the trigger. */}
+      <div className="ag-fold-header">
+        <button
+          type="button"
+          className="ag-fold-head"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <Chevron open={open} />
+          <span className="ag-fold-label">{groupSummary(tools)}</span>
+          {failed > 0 && (
+            <span className="ag-fold-fails">
+              {failed} failed
+            </span>
+          )}
+        </button>
+        {open && failuresToggleVisible(tools.length, failed) && (
+          <FailuresOnlyToggle failuresOnly={failuresOnly} onChange={setFailuresOnly} />
         )}
-      </button>
-      {open && failuresToggleVisible(tools.length, failed) && (
-        <FailuresOnlyToggle failuresOnly={failuresOnly} onChange={setFailuresOnly} />
-      )}
+      </div>
       {open &&
         visibleActivityEntries(entries, failuresOnly).map((entry) =>
           entry.kind === "tool" ? (
-            <StepRow key={entry.item.id} item={entry.item} />
+            <StepRow key={entry.item.id} item={entry.item} retriedSuccessfully={retried.has(entry.item)} />
           ) : (
             <div className="ag-note" key={entry.id}>
               {entry.text}
