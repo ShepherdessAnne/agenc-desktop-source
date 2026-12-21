@@ -11,19 +11,47 @@ import { TerminalPaneRegistry } from "../src/renderer/src/components/TerminalPan
 
 /**
  * A synthetic xterm buffer: rows of text, each optionally the wrapped
- * continuation of the row above. translateToString mirrors xterm's
- * trimRight contract.
+ * continuation of the row above. Cells mirror xterm's own layout — a wide
+ * glyph is a width-2 cell plus a width-0 continuation, a combining
+ * sequence or emoji is one cell holding several UTF-16 units — so match
+ * coordinates are asserted in buffer cells, not string offsets. A row may
+ * also give its cells explicitly, for blank wrap padding a printed space
+ * never produces.
  */
-function syntheticBuffer(rows: readonly { text: string; wrapped?: boolean }[]): TerminalFindBuffer {
+interface SyntheticCell { readonly chars: string; readonly width: number }
+function cellsOf(text: string): SyntheticCell[] {
+  const cells: SyntheticCell[] = [];
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text);
+  for (const { segment } of graphemes) {
+    const wide = [...segment].some(char => {
+      const code = char.codePointAt(0)!;
+      return code >= 0x1100 && (code <= 0x115f || code >= 0x2e80);
+    });
+    cells.push({ chars: segment, width: wide ? 2 : 1 });
+    if (wide) cells.push({ chars: "", width: 0 });
+  }
+  return cells;
+}
+function syntheticBuffer(rows: readonly {
+  text?: string;
+  cells?: readonly SyntheticCell[];
+  wrapped?: boolean;
+}[]): TerminalFindBuffer {
+  const lines = rows.map(row => row.cells ?? cellsOf(row.text ?? ""));
   return {
     length: rows.length,
     getLine: y => {
       const row = rows[y];
-      if (row === undefined) return undefined;
+      const cells = lines[y];
+      if (row === undefined || cells === undefined) return undefined;
       return {
         isWrapped: row.wrapped ?? false,
-        translateToString: (trimRight = false) =>
-          trimRight ? row.text.replace(/\s+$/, "") : row.text,
+        length: cells.length,
+        getCell: x => {
+          const cell = cells[x];
+          if (cell === undefined) return undefined;
+          return { getChars: () => cell.chars, getWidth: () => cell.width };
+        },
       };
     },
   };
@@ -131,6 +159,120 @@ describe("find in terminal scrollback", () => {
     expect(state.label).toBe("No matches");
   });
 
+
+  it("reports cell coordinates after wide glyphs, not string offsets", () => {
+    // 界 occupies cells 0-1, so "error" starts at cell 3, not offset 2,
+    // and searching 界 itself selects both of its cells.
+    const buffer = syntheticBuffer([{ text: "界 error 界" }]);
+    expect(findTerminalMatches(buffer, "error")).toEqual([
+      { line: 0, column: 3, length: 5 },
+    ]);
+    expect(findTerminalMatches(buffer, "界")).toEqual([
+      { line: 0, column: 0, length: 2 },
+      { line: 0, column: 9, length: 2 },
+    ]);
+  });
+
+  it("keeps combining sequences and emoji in their single cells", () => {
+    // café with a combining accent is 4 cells; the emoji is one width-2
+    // cell at column 5, so "error" starts at cell 8.
+    const buffer = syntheticBuffer([{ text: "cafe\u0301 \u{1f600} error" }]);
+    expect(findTerminalMatches(buffer, "cafe\u0301")).toEqual([
+      { line: 0, column: 0, length: 4 },
+    ]);
+    expect(findTerminalMatches(buffer, "\u{1f600}")).toEqual([
+      { line: 0, column: 5, length: 2 },
+    ]);
+    expect(findTerminalMatches(buffer, "error")).toEqual([
+      { line: 0, column: 8, length: 5 },
+    ]);
+  });
+
+  it("maps matches back to cells when case folding expands a character", () => {
+    // İ folds to "i" + combining dot above: two UTF-16 units from one
+    // cell. Neither the match on it nor the text after it may shift.
+    const buffer = syntheticBuffer([{ text: "\u0130 error \u0130STANBUL" }]);
+    expect(findTerminalMatches(buffer, "i\u0307")).toEqual([
+      { line: 0, column: 0, length: 1 },
+      { line: 0, column: 8, length: 1 },
+    ]);
+    expect(findTerminalMatches(buffer, "\u0130")).toEqual([
+      { line: 0, column: 0, length: 1 },
+      { line: 0, column: 8, length: 1 },
+    ]);
+    expect(findTerminalMatches(buffer, "error")).toEqual([
+      { line: 0, column: 2, length: 5 },
+    ]);
+    expect(findTerminalMatches(buffer, "i\u0307stanbul")).toEqual([
+      { line: 0, column: 8, length: 8 },
+    ]);
+    // Greek final sigma: typed either way, the word still matches.
+    const greek = syntheticBuffer([{ text: "\u039f\u0394\u039f\u03a3 error" }]);
+    expect(findTerminalMatches(greek, "\u03bf\u03b4\u03bf\u03c2")).toEqual([
+      { line: 0, column: 0, length: 4 },
+    ]);
+    expect(findTerminalMatches(greek, "error")).toEqual([
+      { line: 0, column: 5, length: 5 },
+    ]);
+  });
+
+  it("matches across a wrapped line that carries wide glyphs", () => {
+    const buffer = syntheticBuffer([
+      { text: "error-\u754c-" },
+      { text: "tail error", wrapped: true },
+    ]);
+    // The needle spans the wrap: 界 (2 cells) + "-" + "tail" from cell 6.
+    expect(findTerminalMatches(buffer, "\u754c-tail")).toEqual([
+      { line: 0, column: 6, length: 7 },
+    ]);
+    expect(findTerminalMatches(buffer, "error")).toEqual([
+      { line: 0, column: 0, length: 5 },
+      { line: 1, column: 5, length: 5 },
+    ]);
+  });
+
+  it("crosses wrap padding left by a wide glyph, keeps printed spaces", () => {
+    // A wide glyph that does not fit leaves a blank padding cell at the
+    // wrap boundary; it is not text, but a spanning selection crosses it.
+    const padded = syntheticBuffer([
+      { cells: [
+        { chars: "a", width: 1 }, { chars: "b", width: 1 },
+        { chars: "c", width: 1 }, { chars: "d", width: 1 },
+        { chars: "", width: 1 },
+      ] },
+      { text: "\u754c error", wrapped: true },
+    ]);
+    expect(findTerminalMatches(padded, "d\u754c")).toEqual([
+      { line: 0, column: 3, length: 4 },
+    ]);
+    expect(findTerminalMatches(padded, "error")).toEqual([
+      { line: 1, column: 3, length: 5 },
+    ]);
+    // Printed spaces at a wrap boundary are text and stay searchable.
+    const spaced = syntheticBuffer([
+      { text: "ab   " },
+      { text: "cd", wrapped: true },
+    ]);
+    expect(findTerminalMatches(spaced, "b   c")).toEqual([
+      { line: 0, column: 1, length: 5 },
+    ]);
+  });
+
+  it("refreshes onto reflowed coordinates after a resize rewraps the line", () => {
+    const state = new TerminalFindState();
+    const wide = syntheticBuffer([{ text: "xxxx error" }]);
+    expect(state.search(wide, "error")).toEqual({ line: 0, column: 5, length: 5 });
+    // The pane narrowed: the same logical line now wraps before the match.
+    const narrow = syntheticBuffer([
+      { text: "xxxx " },
+      { text: "error", wrapped: true },
+    ]);
+    expect(state.refresh(narrow)).toEqual({ line: 1, column: 0, length: 5 });
+    expect(state.label).toBe("1 of 1");
+    // And widening again moves it back.
+    expect(state.refresh(wide)).toEqual({ line: 0, column: 5, length: 5 });
+  });
+
   it("owns the find keys and leaves the rest to the shell", () => {
     // Open: Ctrl+F off macOS, Cmd+F on it; the other modifier is the shell's.
     expect(terminalFindKeyAction(key({ key: "f", ctrlKey: true }), false, "linux")).toBe("open");
@@ -148,8 +290,9 @@ describe("find in terminal scrollback", () => {
     expect(terminalFindKeyAction(key({ key: "c", ctrlKey: true }), true, "linux")).toBeNull();
   });
 
-  it("sends no PTY input and creates or closes no terminal", async () => {
-    const ptyWrite = vi.fn();
+  it("creates or closes no terminal across a find session", async () => {
+    // PTY input is asserted where it can actually happen: the mounted
+    // pane test spies on the real IPC surface during keyboard find.
     const api = {
       terminalList: vi.fn(async () => []),
       terminalStart: vi.fn(async () => ({ ok: true })),
@@ -176,7 +319,6 @@ describe("find in terminal scrollback", () => {
     expect(terminalFindKeyAction(key({ key: "Escape" }), true, "linux")).toBe("close");
     state.clear();
 
-    expect(ptyWrite).not.toHaveBeenCalled();
     expect(api.terminalStart.mock.calls.length).toBe(startsBefore);
     expect(api.terminalKill).not.toHaveBeenCalled();
     expect(registry.snapshot.tabs.map(tab => tab.id)).toEqual(tabsBefore);

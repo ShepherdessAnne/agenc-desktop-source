@@ -391,21 +391,29 @@ export function TerminalPane({
   }, [active, closeFind]);
 
   // Output arriving under an open find refreshes the matches from the
-  // buffer as it stands, without yanking the viewport to follow it.
+  // buffer as it stands, without yanking the viewport to follow it. A
+  // resize reflows the buffer just as surely — wrapped rows move, so the
+  // selected coordinates stale the same way — and refreshes likewise.
   useEffect(() => {
     if (!findOpen || findTabRef.current === null) return;
     const term = termsRef.current.get(findTabRef.current);
     if (term === undefined) return;
     let timer = 0;
-    const subscription = term.onWriteParsed(() => {
+    const scheduleRefresh = (): void => {
       if (timer) return;
       timer = window.setTimeout(() => {
         timer = 0;
         revealMatch(findStateRef.current.refresh(term.buffer.active), false);
         setFindLabel(findStateRef.current.label);
       }, 90);
-    });
-    return () => { window.clearTimeout(timer); subscription.dispose(); };
+    };
+    const writeSubscription = term.onWriteParsed(scheduleRefresh);
+    const resizeSubscription = term.onResize(scheduleRefresh);
+    return () => {
+      window.clearTimeout(timer);
+      writeSubscription.dispose();
+      resizeSubscription.dispose();
+    };
   }, [findOpen, active, revealMatch]);
 
   useEffect(() => registry.connect(setSnapshot), [registry]);

@@ -5,12 +5,26 @@
  * no terminal creation or closure, and the buffered text is never touched.
  * A match is a buffer line, a column on that line, and a length in cells;
  * the view brings it into sight with scrollToLine + select.
+ *
+ * Coordinates are buffer cells, never string offsets. The haystack is
+ * built cell by cell — a wide glyph is one cell of width 2 plus its
+ * width-0 continuation, a combining sequence or emoji is one cell whose
+ * text may be several UTF-16 units — and every folded character remembers
+ * the cell it came from, so a match span maps back to the exact cells it
+ * covers even when case folding expands a character (İ folds to two).
  */
+
+/** The slice of an xterm buffer cell the search reads. */
+export interface TerminalFindCell {
+  getChars(): string;
+  getWidth(): number;
+}
 
 /** The slice of an xterm buffer line the search reads. */
 export interface TerminalFindLine {
   readonly isWrapped: boolean;
-  translateToString(trimRight?: boolean): string;
+  readonly length: number;
+  getCell(x: number): TerminalFindCell | undefined;
 }
 
 /** The slice of an xterm buffer the search reads. */
@@ -25,11 +39,35 @@ export interface TerminalFindMatch {
   readonly length: number;
 }
 
+/** One buffer cell in a logical line, with the text it contributes. */
+interface LogicalCell {
+  readonly line: number;
+  readonly column: number;
+  readonly width: number;
+  /** Raw cell chars: "" for a never-written cell, " " for a printed space. */
+  readonly chars: string;
+  /** Searchable text: the cell's chars, a space for a blank cell, or ""
+   * for a wide glyph's continuation and for wrap padding. */
+  readonly text: string;
+}
+
+/**
+ * Case-fold one piece of text for comparison. Folding is per cell on the
+ * haystack side, so the final-sigma context rule cannot apply there;
+ * folding ς and σ to the same letter on both sides keeps Greek words
+ * matching however they were typed.
+ */
+function fold(text: string): string {
+  return text.toLowerCase().replaceAll("ς", "σ");
+}
+
 /**
  * Literal, case-insensitive matches in one buffer. Wrapped rows are joined
  * back into their logical line first, so text split by the terminal width
- * still matches, and the hit is reported at the row and column where it
- * starts. Overlapping hits are reported once, left to right.
+ * still matches, and the hit is reported at the row and cell column where
+ * it starts, with a length in cells that covers every cell the match
+ * touches — across a wrap, and including wide glyphs at their full width.
+ * Overlapping hits are reported once, left to right.
  */
 export function findTerminalMatches(
   buffer: TerminalFindBuffer,
@@ -37,40 +75,92 @@ export function findTerminalMatches(
 ): TerminalFindMatch[] {
   const matches: TerminalFindMatch[] = [];
   if (query.length === 0) return matches;
-  const needle = query.toLowerCase();
+  const needle = fold(query);
   let y = 0;
   while (y < buffer.length) {
     // One logical line: a row plus every wrapped row that continues it.
-    const rows: { y: number; text: string }[] = [];
+    const rows: { y: number; line: TerminalFindLine }[] = [];
     let row = buffer.getLine(y);
     if (row === undefined) { y += 1; continue; }
-    rows.push({ y, text: row.translateToString(false) });
+    rows.push({ y, line: row });
     while (y + 1 < buffer.length) {
       const next = buffer.getLine(y + 1);
       if (next === undefined || !next.isWrapped) break;
       y += 1;
-      rows.push({ y, text: next.translateToString(false) });
+      rows.push({ y, line: next });
     }
     y += 1;
-    // Only the last row may be trimmed; a wrapped row's trailing cells are
-    // part of the line the shell printed.
-    const last = rows[rows.length - 1]!;
-    last.text = buffer.getLine(last.y)?.translateToString(true) ?? last.text;
-    const joined = rows.map(entry => entry.text).join("");
-    const haystack = joined.toLowerCase();
+
+    // Flatten the rows into cells. A blank cell reads as a space; a
+    // width-0 continuation contributes no text of its own. Only the last
+    // row may be trimmed: trailing blanks there are padding, while a
+    // wrapped row's cells are part of the line the shell printed — except
+    // blank cells at a wrap boundary, which are the padding xterm leaves
+    // when a wide glyph does not fit and moves to the next row. Those
+    // contribute no text but still count as cells a spanning selection
+    // must cross.
+    const cells: LogicalCell[] = [];
+    rows.forEach(({ y: rowY, line }, rowIndex) => {
+      const lastRow = rowIndex === rows.length - 1;
+      const rowCells: LogicalCell[] = [];
+      for (let x = 0; x < line.length; x += 1) {
+        const cell = line.getCell(x);
+        if (cell === undefined) continue;
+        const chars = cell.getChars();
+        const width = cell.getWidth();
+        rowCells.push({
+          line: rowY,
+          column: x,
+          width,
+          chars,
+          text: chars.length > 0 ? chars : width > 0 ? " " : "",
+        });
+      }
+      if (lastRow) {
+        // Trim trailing blank/space cells: padding, not searchable text.
+        let end = rowCells.length;
+        while (end > 0 && rowCells[end - 1]!.text.trim() === "") end -= 1;
+        rowCells.length = end;
+      } else {
+        // Wrap padding: trailing never-written cells (no chars, width 1)
+        // at the boundary. A printed space keeps its char and stays text.
+        for (let i = rowCells.length - 1; i >= 0; i -= 1) {
+          const cell = rowCells[i]!;
+          if (cell.text !== " " || cell.chars !== "") break;
+          rowCells[i] = { ...cell, text: "" };
+        }
+      }
+      cells.push(...rowCells);
+    });
+
+    // Fold cell by cell, remembering which cell each folded UTF-16 unit
+    // came from. A match found in folded space then maps back to cells,
+    // however folding changed the lengths along the way.
+    let haystack = "";
+    const cellOfUnit: number[] = [];
+    cells.forEach((cell, index) => {
+      const folded = fold(cell.text);
+      haystack += folded;
+      for (let i = 0; i < folded.length; i += 1) cellOfUnit.push(index);
+    });
+
     let from = 0;
     for (;;) {
       const at = haystack.indexOf(needle, from);
       if (at === -1) break;
-      let offset = at;
-      for (const entry of rows) {
-        if (offset < entry.text.length || entry === last) {
-          matches.push({ line: entry.y, column: offset, length: query.length });
-          break;
-        }
-        offset -= entry.text.length;
-      }
-      from = at + Math.max(1, query.length);
+      const startIndex = cellOfUnit[at]!;
+      const endIndex = cellOfUnit[at + needle.length - 1]!;
+      const start = cells[startIndex]!;
+      const end = cells[endIndex]!;
+      matches.push({
+        line: start.line,
+        column: start.column,
+        // Cells from the first touched cell through the last, counting a
+        // wide final glyph at its full width (its continuation cell is
+        // the next cell in the list, so endIndex + width reaches past it).
+        length: endIndex + Math.max(1, end.width) - startIndex,
+      });
+      from = at + Math.max(1, needle.length);
     }
   }
   return matches;
