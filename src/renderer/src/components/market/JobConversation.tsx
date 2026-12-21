@@ -16,10 +16,23 @@ export function JobConversation({ entries, me, deadline, waiting, onSend, onEarl
   const [error, setError] = useState("");
   async function send(kind: ConversationKind, content: string, parent: string | null) {
     setBusy(true);
-    try { await onSend(kind, content, parent); setBody(""); setReply(null); setError(""); }
+    try {
+      await onSend(kind, content, parent);
+      // An acknowledgement is about another message, never the editor: it
+      // must not clear unsent text or the selected reply parent. A sent
+      // draft clears only if it is still the current text, so edits typed
+      // while the request was in flight survive; likewise the reply parent
+      // clears only if it is still the one that was sent.
+      if (kind !== "ack") {
+        setBody(current => current === content ? "" : current);
+        setReply(current => current === parent ? null : current);
+      }
+      setError("");
+    }
     catch { setError("The message could not be sent. Retry while the job is open."); }
     finally { setBusy(false); }
   }
+  const replyTarget = reply === null ? null : entries.find(entry => entry.message.id === reply) ?? null;
   return <section aria-label="Private job conversation" className="market-card">
     <h4>Job conversation</h4>
     <p>{waiting === "waitingForBuyer" ? "Waiting for buyer. " : waiting === "waitingForRoom" ? "Waiting for room. " : ""}Work is due {new Date(deadline).toLocaleString()}.</p>
@@ -32,6 +45,8 @@ export function JobConversation({ entries, me, deadline, waiting, onSend, onEarl
     <ol>{entries.map(({ author, message }) => <li key={message.id}><small>{author === me ? "You" : author} · {message.kind}</small>
       <p>{message.body}</p>{author !== me && message.kind === "question" && <button type="button" className="market-link" onClick={() => setReply(message.id)}>Reply</button>}
       {author !== me && message.kind !== "ack" && <button type="button" className="market-link" disabled={busy} onClick={() => void send("ack", "Acknowledged", message.id)}>Acknowledge</button>}</li>)}</ol>
+    {reply && <p>{replyTarget ? `Replying to ${replyTarget.author === me ? "You" : replyTarget.author}: ${replyTarget.message.body}` : "Replying to a question"}{" "}
+      <button type="button" className="market-link" onClick={() => setReply(null)}>Cancel reply</button></p>}
     <label>{reply ? "Your reply" : "Your message"}<textarea maxLength={8000} value={body} onChange={e => setBody(e.target.value)} /></label>
     {reply ? <button type="button" className="market-button" disabled={busy || !body.trim()} onClick={() => void send("reply", body, reply)}>Send reply</button> :
       <><button type="button" className="market-button" disabled={busy || !body.trim()} onClick={() => void send("question", body, null)}>Ask a question</button>
