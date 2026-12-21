@@ -209,3 +209,72 @@ it("cancelling a reply shows its target, keeps the text and sends nothing", asyn
     await act(async () => root.unmount());
   }
 });
+
+it("target-only change in flight preserves unchanged text and new target", async () => {
+  const send = deferred();
+  const onSend = vi.fn(() => send.promise);
+  const { dom, root } = await mount(onSend);
+  try {
+    await type(dom, "Same text");
+    await click(buttons(dom, "Reply")[0]!);
+    await click(buttonNamed(dom, "Send reply")!);
+    await click(buttons(dom, "Reply")[1]!);
+    await act(async () => { send.resolve(); });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("reply", "Same text", "q1");
+    expect(draft(dom)).toBe("Same text");
+    expect(dom.document.body.textContent).toContain("Replying to buyer: And by when?");
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("same-target edited text in flight preserves text and target", async () => {
+  const send = deferred();
+  const onSend = vi.fn(() => send.promise);
+  const { dom, root } = await mount(onSend);
+  try {
+    await type(dom, "Version one");
+    await click(buttons(dom, "Reply")[0]!);
+    await click(buttonNamed(dom, "Send reply")!);
+    await type(dom, "Version two");
+    await act(async () => { send.resolve(); });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("reply", "Version one", "q1");
+    expect(draft(dom)).toBe("Version two");
+    expect(dom.document.body.textContent).toContain("Replying to buyer: Which format do you want?");
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("cancel-only in flight preserves unchanged text, context stays cancelled", async () => {
+  const send = deferred();
+  const onSend = vi.fn(() => send.promise);
+  const { dom, root } = await mount(onSend);
+  try {
+    await type(dom, "Unchanged");
+    await click(buttons(dom, "Reply")[0]!);
+    await click(buttonNamed(dom, "Send reply")!);
+    await click(buttonNamed(dom, "Cancel reply")!);
+    await act(async () => { send.resolve(); });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("reply", "Unchanged", "q1");
+    expect(draft(dom)).toBe("Unchanged");
+    expect(dom.document.body.textContent).not.toContain("Replying to");
+    expect(buttonNamed(dom, "Ask a question")).toBeDefined();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("edit away and back in flight still preserves draft and target", async () => {
+  const send = deferred();
+  const onSend = vi.fn(() => send.promise);
+  const { dom, root } = await mount(onSend);
+  try {
+    await type(dom, "Round trip");
+    await click(buttons(dom, "Reply")[0]!);
+    await click(buttonNamed(dom, "Send reply")!);
+    await type(dom, "Round trip!");
+    await type(dom, "Round trip");
+    await act(async () => { send.resolve(); });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(draft(dom)).toBe("Round trip");
+    expect(dom.document.body.textContent).toContain("Replying to buyer: Which format do you want?");
+  } finally { await act(async () => root.unmount()); }
+});
