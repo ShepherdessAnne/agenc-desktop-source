@@ -294,20 +294,43 @@ export function statusLabel(job: JobView, now: number = Date.now()): string {
   return STATUS_LABEL[job.status];
 }
 
-/** Buyer job statuses in the order a job moves through them, for the filter's choices. */
-export const BUYER_JOB_STATUSES: readonly JobView["status"][] = [
-  "needs_approval", "starting", "waiting", "working", "changes_requested", "delivered",
-  "in_review", "paid", "refunded", "declined", "problem", "failed",
+/**
+ * The words a buyer job's line can carry (`statusLabel`), in the order a job
+ * moves through them, for the filter's choices. The filter speaks the same
+ * words as the rows: a refund after a delivery is "refunded", not grouped
+ * under "cancelled", and a turned-down or disputed job is not grouped under
+ * "in review" (that word is only the older turn-down's).
+ */
+export const BUYER_JOB_STATUS_LABELS: readonly string[] = [
+  "needs your ok", "starting", "waiting", "working", "changes asked", "delivered",
+  "turned down", "disputed", "in review", "paid", "refunded", "cancelled",
+  "not approved", "problem", "did not start",
 ];
 
 /**
- * Whether a loaded buyer job matches the local search and status filter.
- * The search matches the title as shown (and as written) or the task
- * address, case-insensitively; a job with no task address yet simply has
- * no address to match. An empty search and "all" match everything.
+ * The status filter's choices: the words the loaded jobs' lines carry, plus
+ * the chosen one even when no loaded job carries it any more (a job can move
+ * from delivered to paid while filtered), in lifecycle order. Words no
+ * loaded job carries are not offered.
  */
-export function buyerJobMatches(job: Pick<JobView, "title" | "task" | "status">, query: string, status: string): boolean {
-  if (status !== "all" && job.status !== status) return false;
+export function buyerJobStatusOptions(jobs: readonly JobView[], chosen: string, now: number = Date.now()): string[] {
+  const present = new Set(jobs.map((job) => statusLabel(job, now)));
+  if (chosen !== "all") present.add(chosen);
+  const ordered = BUYER_JOB_STATUS_LABELS.filter((label) => present.has(label));
+  // A chosen word outside the known list (none today) stays selectable rather than vanishing.
+  return [...ordered, ...[...present].filter((label) => !BUYER_JOB_STATUS_LABELS.includes(label))];
+}
+
+/**
+ * Whether a loaded buyer job matches the local search and status filter.
+ * The status is the word on the job's line (`statusLabel`), so what a buyer
+ * reads is what they can pick. The search matches the title as shown (and
+ * as written) or the task address, case-insensitively; a job with no task
+ * address yet simply has no address to match. An empty search and "all"
+ * match everything.
+ */
+export function buyerJobMatches(job: JobView, query: string, status: string, now: number = Date.now()): boolean {
+  if (status !== "all" && statusLabel(job, now) !== status) return false;
   const needle = query.trim().toLowerCase();
   if (needle === "") return true;
   return jobTitle(job.title).toLowerCase().includes(needle)
@@ -661,11 +684,14 @@ function JobRow({ scope, job, stale, hidden = false, features, agentName, focuse
   }, [waitsForPerson]);
   const row = useRef<HTMLLIElement | null>(null);
   useEffect(() => {
-    if (!focused) return;
+    // A filter-hidden row is not scrolled to and does not consume the focus:
+    // the parent clears the filter for a focused job, and this runs again
+    // once the row is actually shown.
+    if (!focused || hidden) return;
     setOpen(true);
     row.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     onFocused();
-  }, [focused, onFocused]);
+  }, [focused, hidden, onFocused]);
   const [asking, setAsking] = useState(false);
   const [turningDown, setTurningDown] = useState(false);
   const [disputing, setDisputing] = useState(false);
@@ -1234,11 +1260,17 @@ export function MarketJobs({ selectedTask, data, role, onRole, focusJobId, onFoc
   // price; Clear shows the loaded jobs again in their original order.
   const [jobQuery, setJobQuery] = useState("");
   const [jobStatus, setJobStatus] = useState("all");
-  const filterActive = jobQuery.trim() !== "" || jobStatus !== "all";
   const clearFilter = useCallback(() => { setJobQuery(""); setJobStatus("all"); }, []);
-  // A job another screen asks to show is shown, even if the filter hid it.
+  // A job another screen asks to show is shown, even if the filter hid it:
+  // the filter is ignored on the focus render itself (list and rows alike),
+  // so the row can scroll into view before the focus is consumed, and the
+  // filter state is then cleared for the renders after it.
+  const focusShown = role === "buying" && focusJobId !== null && jobs.some((job) => job.id === focusJobId);
+  const shownQuery = focusShown ? "" : jobQuery;
+  const shownStatus = focusShown ? "all" : jobStatus;
+  const filterActive = shownQuery.trim() !== "" || shownStatus !== "all";
   useEffect(() => { if (focusJobId !== null) clearFilter(); }, [focusJobId, clearFilter]);
-  const shownJobs = role === "buying" ? jobs.filter((job) => buyerJobMatches(job, jobQuery, jobStatus)).length : jobs.length;
+  const shownJobs = role === "buying" ? jobs.filter((job) => buyerJobMatches(job, shownQuery, shownStatus)).length : jobs.length;
   const filterBar = role === "buying" && jobs.length > 0 ? (
     <div className="market-jobs-filter">
       <div className="market-search market-jobs-search">
@@ -1247,15 +1279,14 @@ export function MarketJobs({ selectedTask, data, role, onRole, focusJobId, onFoc
           <path d="m10.5 10.5 3.2 3.2" />
         </svg>
         <input type="search" aria-label="Search jobs you paid for" placeholder="Search by title or task address"
-          value={jobQuery} spellCheck={false} autoComplete="off" onChange={(event) => setJobQuery(event.target.value)} />
+          value={shownQuery} spellCheck={false} autoComplete="off" onChange={(event) => setJobQuery(event.target.value)} />
       </div>
-      <MarketSelect ariaLabel="Filter jobs by status" value={jobStatus} onChange={setJobStatus}
+      <MarketSelect ariaLabel="Filter jobs by status" value={shownStatus} onChange={setJobStatus}
         options={[{ value: "all", label: "All statuses" },
-          // Only the statuses the loaded jobs are in, plus the chosen one:
-          // a job can move out of it (delivered, then paid) while filtered.
-          ...BUYER_JOB_STATUSES
-            .filter((status) => status === jobStatus || jobs.some((job) => job.status === status))
-            .map((status) => ({ value: status, label: STATUS_LABEL[status] }))]} />
+          // The words the loaded jobs' lines carry, plus the chosen one even
+          // at zero: a job can move out of it (delivered, then paid) while
+          // filtered, and "refunded" is not hidden under "cancelled".
+          ...buyerJobStatusOptions(jobs, shownStatus).map((label) => ({ value: label, label }))]} />
       <button type="button" className="market-button" disabled={!filterActive} onClick={clearFilter}>Clear</button>
       <p className="market-muted market-jobs-filter-scope" role="status">
         {filterActive
@@ -1291,7 +1322,7 @@ export function MarketJobs({ selectedTask, data, role, onRole, focusJobId, onFoc
       <ul className="market-jobs" hidden={role === "buying" && filterActive && shownJobs === 0}>
         {jobs.map((job) => (
           <JobRow scope={scope} features={data.overview.capabilities ?? []} key={JSON.stringify([scope, job.id])} job={job}
-            hidden={role === "buying" && !buyerJobMatches(job, jobQuery, jobStatus)}
+            hidden={role === "buying" && !buyerJobMatches(job, shownQuery, shownStatus)}
             stale={data.jobsStale || data.staleJobIds?.has(job.id)} agentName={names.get(job.agentId) ?? null} walletNames={walletNames}
             focused={job.id === focusJobId} onFocused={onFocused} refresh={refresh} recheckJobs={data.recheckJobs} payers={payers} workAsks={data.workAsks} />
         ))}
