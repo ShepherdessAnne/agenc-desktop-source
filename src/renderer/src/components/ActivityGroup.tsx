@@ -8,7 +8,7 @@
 
 import { marketStepLabel, marketToolOf } from "../marketStepWords.js";
 import { failedStep } from "../marketExpectedNo.js";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { activityVerb, unansweredResult } from "../activityWords.js";
 import { delegateAgentLabel, isDelegateAgent } from "../../../shared/delegation.js";
@@ -216,30 +216,75 @@ export type ActivityEntry =
   | { readonly kind: "tool"; readonly item: ToolItem }
   | { readonly kind: "note"; readonly id: string; readonly text: string };
 
+/** A passing chain also ran its final command. Ignore quotes, comments and directory changes. */
+function lastChainedCommand(command: string): string | undefined {
+  const masked = command.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\./g, token => " ".repeat(token.length));
+  const boundary = masked.lastIndexOf("&&");
+  if (boundary < 0 || /[#|`$();\n'"<>]|(?:^|&&)\s*(?:cd|pushd|popd)\b/.test(masked)) return undefined;
+  const last = command.slice(boundary + 2).trim();
+  return /^[\w./:-]+(?:\s+[\w./:-]+)*$/.test(last) ? last : undefined;
+}
+
+/**
+ * The unresolved failures of a group: failedStep rows that no later
+ * settled success of the same command (same working directory, chained
+ * final command included) superseded. This one set is the meaning of
+ * "failed" everywhere it is shown: the header badge counts it, the
+ * toggle is offered only when it is non-empty, and failures-only shows
+ * exactly its rows. A superseded failed attempt stays visible under
+ * All, in its original place; it is history, not a failure still
+ * standing, so it never appears under failures-only.
+ */
+export function unresolvedFailedTools(
+  tools: readonly ToolItem[],
+): ReadonlySet<ToolItem> {
+  const passed = new Set<string>();
+  const unresolved = new Set<ToolItem>();
+  for (const tool of [...tools].reverse()) {
+    const input = tool.input as Record<string, unknown> | null;
+    const command = input?.command ?? input?.cmd;
+    const key = activityVerb(tool.toolName) === "running commands" && typeof command === "string"
+      ? JSON.stringify([command.trim(), input?.cwd ?? input?.workdir]) : undefined;
+    if (failedStep(tool)) {
+      if (!key || !passed.has(key)) unresolved.add(tool);
+    } else if (key && typeof command === "string" && tool.settled && !tool.approvalDenied) {
+      passed.add(key);
+      const last = lastChainedCommand(command);
+      if (last) passed.add(JSON.stringify([last, input?.cwd ?? input?.workdir]));
+    }
+  }
+  return unresolved;
+}
+
 /**
  * Whether an expanded group offers "Show failures only": a folded pile
  * (small piles of two or fewer never fold, and stay unchanged) that
- * contains at least one failed step. No new size threshold is invented;
- * the existing fold boundary is the short/long line.
+ * contains at least one unresolved failed step. No new size threshold
+ * is invented; the existing fold boundary is the short/long line.
  */
 export function failuresToggleVisible(toolCount: number, failedCount: number): boolean {
   return toolCount > 2 && failedCount > 0;
 }
 
 /**
- * The entries an expanded group shows. Failures-only keeps the failed
- * tool rows (the existing failedStep classification, so a Market tool's
- * expected "no" is not a failure) in their original order and identity;
- * All returns every entry untouched, notes included, in original order.
- * Filtering only hides rows: it never reruns a tool.
+ * The entries an expanded group shows. Failures-only keeps exactly the
+ * unresolved failed rows (unresolvedFailedTools: the failedStep
+ * classification, so a Market tool's expected "no" is not a failure,
+ * minus attempts a later success superseded) in their original order
+ * and identity; All returns every entry untouched, notes and superseded
+ * attempts included, in original order. Filtering only hides rows: it
+ * never reruns a tool.
  */
 export function visibleActivityEntries(
   entries: readonly ActivityEntry[],
   failuresOnly: boolean,
 ): readonly ActivityEntry[] {
   if (!failuresOnly) return entries;
+  const unresolved = unresolvedFailedTools(
+    entries.flatMap((entry) => (entry.kind === "tool" ? [entry.item] : [])),
+  );
   return entries.filter(
-    (entry) => entry.kind === "tool" && failedStep(entry.item),
+    (entry) => entry.kind === "tool" && unresolved.has(entry.item),
   );
 }
 
@@ -271,8 +316,26 @@ export function FailuresOnlyToggle({
   readonly failuresOnly: boolean;
   readonly onChange: (value: boolean) => void;
 }): ReactNode {
+  const group = useRef<HTMLDivElement>(null);
+  // A live update can leave no unresolved failures and take this toggle
+  // away while one of its buttons holds focus. Hand focus to the group's
+  // own head instead of dropping it on the page body, so keyboard place
+  // is kept where the person was working. Layout timing: the cleanup
+  // must run while the toggle is still in the tree and still focused;
+  // a passive cleanup runs after removal, when focus is already lost.
+  useLayoutEffect(() => {
+    const node = group.current;
+    return () => {
+      if (node === null || typeof document === "undefined") return;
+      if (!node.contains(document.activeElement)) return;
+      node
+        .closest(".tl-fold, .tl-group, .ag-steps")
+        ?.querySelector<HTMLElement>(".tl-work-head, .ag-fold-head")
+        ?.focus();
+    };
+  }, []);
   return (
-    <div className="ag-failures-toggle" role="group" aria-label="Activity steps">
+    <div ref={group} className="ag-failures-toggle" role="group" aria-label="Activity steps">
       <button
         type="button"
         aria-pressed={!failuresOnly}
@@ -317,7 +380,7 @@ export function ActivityGroup({
       entry.kind === "tool",
     )
     .map((entry) => entry.item);
-  const failed = tools.filter((tool) => failedStep(tool)).length;
+  const failed = unresolvedFailedTools(tools).size;
   const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
   // Small piles never fold: two bars ARE the compact form.
   if (tools.length <= 2) {

@@ -1,5 +1,3 @@
-import { activityVerb } from "../activityWords.js";
-import { failedStep } from "../marketExpectedNo.js";
 import { Markdown } from "./Markdown.js";
 import { AskLine } from "./timeline/AskCard.js";
 /**
@@ -28,6 +26,7 @@ import {
   StepRow,
   failuresToggleVisible,
   stepLabel,
+  unresolvedFailedTools,
   useFailuresOnly,
 } from "./ActivityGroup.js";
 import { ChangesCard, type LoadFileDiff } from "./timeline/ChangesCard.js";
@@ -47,21 +46,24 @@ function toolsOf(steps: readonly TimelineStep[]): readonly ToolItem[] {
 }
 
 /**
- * The steps an expanded fold or group shows. Failures-only keeps the
- * failed tool steps (the existing failedStep classification, a
- * sub-agent's own call included) in their original order and identity;
- * All returns every step untouched, notes included, in original order.
- * Filtering only hides rows: it never reruns a tool.
+ * The steps an expanded fold or group shows. Failures-only keeps exactly
+ * the unresolved failed steps (unresolvedFailedTools, a sub-agent's own
+ * call included) in their original order and identity — the same set the
+ * header badge counts and the toggle's eligibility reads, so the rows
+ * shown and the "N failed" beside them always agree. All returns every
+ * step untouched, notes and superseded attempts included, in original
+ * order. Filtering only hides rows: it never reruns a tool.
  */
 export function visibleTimelineSteps(
   steps: readonly TimelineStep[],
   failuresOnly: boolean,
 ): readonly TimelineStep[] {
   if (!failuresOnly) return steps;
+  const unresolved = unresolvedFailedTools(toolsOf(steps));
   return steps.filter((step) => {
     const item =
       step.kind === "tool" || step.kind === "child" ? step.item : undefined;
-    return item !== undefined && failedStep(item);
+    return item !== undefined && unresolved.has(item);
   });
 }
 
@@ -283,32 +285,9 @@ export function ReasoningRows({ parts }: { readonly parts: readonly ReasoningPar
   );
 }
 
-/** A passing chain also ran its final command. Ignore quotes, comments and directory changes. */
-function lastChainedCommand(command: string): string | undefined {
-  const masked = command.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\./g, token => " ".repeat(token.length));
-  const boundary = masked.lastIndexOf("&&");
-  if (boundary < 0 || /[#|`$();\n'"<>]|(?:^|&&)\s*(?:cd|pushd|popd)\b/.test(masked)) return undefined;
-  const last = command.slice(boundary + 2).trim();
-  return /^[\w./:-]+(?:\s+[\w./:-]+)*$/.test(last) ? last : undefined;
-}
-
+/** The badge count: unresolved failures only, the set the toggle and filter read too. */
 function failedCount(tools: readonly ToolItem[]): number {
-  const passed = new Set<string>();
-  let failures = 0;
-  for (const tool of [...tools].reverse()) {
-    const input = tool.input as Record<string, unknown> | null;
-    const command = input?.command ?? input?.cmd;
-    const key = activityVerb(tool.toolName) === "running commands" && typeof command === "string"
-      ? JSON.stringify([command.trim(), input?.cwd ?? input?.workdir]) : undefined;
-    if (failedStep(tool)) {
-      if (!key || !passed.has(key)) failures++;
-    } else if (key && typeof command === "string" && tool.settled && !tool.approvalDenied) {
-      passed.add(key);
-      const last = lastChainedCommand(command);
-      if (last) passed.add(JSON.stringify([last, input?.cwd ?? input?.workdir]));
-    }
-  }
-  return failures;
+  return unresolvedFailedTools(tools).size;
 }
 
 export const WorkFold = memo(function WorkFold({

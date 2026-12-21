@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { createElement, type ReactElement } from "react";
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { ToolItem } from "../sessionProjection.js";
@@ -17,6 +17,7 @@ import {
   ActivityGroup,
   FailuresOnlyToggle,
   failuresToggleVisible,
+  unresolvedFailedTools,
   visibleActivityEntries,
   type ActivityEntry,
 } from "./ActivityGroup.js";
@@ -26,13 +27,14 @@ function tool(
   id: string,
   toolName: string,
   outcome: "ok" | "failed" | "expected-no" = "ok",
+  command = `run ${id}`,
 ): ToolItem {
   return {
     kind: "tool",
     id,
     requestId: `request-${id}`,
     toolName,
-    input: { command: `run ${id}` },
+    input: { command },
     state: "done",
     settled: true,
     ...(outcome === "failed"
@@ -193,19 +195,10 @@ describe("Show failures only in a long activity group", () => {
   });
 
   it("the toggle is two native keyboard buttons that only flip the filter", () => {
-    const onChange = vi.fn();
-    const toggle = FailuresOnlyToggle({ failuresOnly: false, onChange }) as ReactElement<{
-      children: ReactElement<{ onClick: () => void }>[];
-    }>;
-    const [all, failures] = toggle.props.children;
-    // Pressing them reports the choice and nothing else: no tool runner
+    // Pressing them (click and Enter, and focus surviving a live update
+    // that removes the toggle) is covered mounted below; no tool runner
     // is in reach of this component, so nothing can be rerun.
-    failures!.props.onClick();
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(onChange).toHaveBeenLastCalledWith(true);
-    all!.props.onClick();
-    expect(onChange).toHaveBeenLastCalledWith(false);
-
+    const onChange = vi.fn();
     const html = renderToStaticMarkup(
       createElement(FailuresOnlyToggle, { failuresOnly: true, onChange }),
     );
@@ -216,6 +209,7 @@ describe("Show failures only in a long activity group", () => {
     expect(html).not.toContain("tabindex");
     expect(html).toContain('aria-pressed="false">All</button>');
     expect(html).toContain('aria-pressed="true">Show failures only</button>');
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
 
@@ -266,3 +260,279 @@ describe("Show failures only in the timeline fold and live group", () => {
     expect(groupHtml).not.toContain("Show failures only");
   });
 });
+
+describe("unresolved failures: badge, toggle and filter read one set", () => {
+  // A failed command later retried successfully is superseded: it stays
+  // in All as history, offers no toggle by itself, and never shows
+  // under failures-only. Mixed with a failure still standing, the badge
+  // count and the failures-only rows are that one unresolved row.
+  function retrySteps(): TimelineStep[] {
+    return [
+      { kind: "tool", id: "s-r1", item: tool("t-r1", "Bash", "failed", "npm test") },
+      { kind: "note", id: "s-r2", text: "Retrying the suite" },
+      { kind: "tool", id: "s-r3", item: tool("t-r2", "Bash", "ok", "npm test") },
+      { kind: "tool", id: "s-r4", item: tool("t-r3", "Read") },
+      { kind: "tool", id: "s-r5", item: tool("t-r4", "Bash", "ok", "npm run build") },
+    ];
+  }
+  function mixedSteps(): TimelineStep[] {
+    return [
+      ...retrySteps(),
+      { kind: "tool", id: "s-r6", item: tool("t-r5", "Bash", "failed", "npm run lint") },
+    ];
+  }
+
+  it("retry-only: no unresolved failures, no toggle, superseded row stays in All", () => {
+    const steps = retrySteps();
+    const tools = steps.flatMap((step) => (step.kind === "tool" ? [step.item] : []));
+    expect(unresolvedFailedTools(tools).size).toBe(0);
+    expect(failuresToggleVisible(tools.length, unresolvedFailedTools(tools).size)).toBe(false);
+    expect(visibleTimelineSteps(steps, true)).toEqual([]);
+    expect(visibleTimelineSteps(steps, false).map((step) => step.id)).toEqual([
+      "s-r1", "s-r2", "s-r3", "s-r4", "s-r5",
+    ]);
+    const entries: ActivityEntry[] = steps.flatMap((step): ActivityEntry[] =>
+      step.kind === "tool"
+        ? [{ kind: "tool" as const, item: step.item }]
+        : step.kind === "note"
+          ? [{ kind: "note" as const, id: step.id, text: step.text }]
+          : [],
+    );
+    expect(visibleActivityEntries(entries, true)).toEqual([]);
+    expect(entryIds(visibleActivityEntries(entries, false))).toContain("t-r1");
+  });
+
+  it("mixed retry and unresolved: badge count equals the failures-only rows", () => {
+    const steps = mixedSteps();
+    const tools = steps.flatMap((step) => (step.kind === "tool" ? [step.item] : []));
+    const unresolved = unresolvedFailedTools(tools);
+    expect([...unresolved].map((item) => item.id)).toEqual(["t-r5"]);
+    expect(visibleTimelineSteps(steps, true).map((step) => step.id)).toEqual(["s-r6"]);
+    expect(visibleTimelineSteps(steps, true)).toHaveLength(unresolved.size);
+    // All still carries the superseded attempt and the note, in order.
+    expect(visibleTimelineSteps(steps, false).map((step) => step.id)).toEqual([
+      "s-r1", "s-r2", "s-r3", "s-r4", "s-r5", "s-r6",
+    ]);
+  });
+
+  it("a chained passing command supersedes its final command's failure", () => {
+    const tools = [
+      tool("t-c1", "Bash", "failed", "npm test"),
+      tool("t-c2", "Bash", "ok", "npm run build && npm test"),
+      tool("t-c3", "Read"),
+      tool("t-c4", "Bash", "ok", "ls"),
+    ];
+    expect(unresolvedFailedTools(tools).size).toBe(0);
+  });
+});
+
+/**
+ * Mounted evidence (headless Electron, real WorkFold/WorkGroup): a
+ * retry-only fold offers no toggle and no badge while its superseded
+ * row stays in All; a mixed fold's badge and failures-only rows agree;
+ * Enter on the focused toggle filters the live group; and a live update
+ * that resolves the last failure removes the toggle, restores All, and
+ * hands focus to the group head instead of the page body.
+ */
+it.skipIf(process.platform !== "linux")(
+  "mounted WorkFold/WorkGroup: retry-only, mixed, keyboard and live-focus",
+  async () => {
+    const { spawn } = await import("node:child_process");
+    const { createRequire } = await import("node:module");
+    const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join, resolve } = await import("node:path");
+    const { build } = await import("esbuild");
+    const repo = resolve(import.meta.dirname, "../../../..");
+    const directory = await mkdtemp(join(tmpdir(), "agenc-failures-only-"));
+    try {
+      await build({
+        stdin: {
+          contents: String.raw`
+            import React from 'react';
+            import { createRoot } from 'react-dom/client';
+            import { flushSync } from 'react-dom';
+            import { WorkFold, WorkGroup } from './src/renderer/src/components/TimelineWork.tsx';
+            import './src/renderer/styles.css';
+            const tool = (id, outcome, command) => ({
+              kind: 'tool', id, requestId: 'request-' + id, toolName: 'Bash',
+              input: { command }, state: 'done', settled: true,
+              ...(outcome === 'failed' ? { isError: true, output: 'exit 1' } : { output: 'done' }),
+            });
+            const step = (item) => ({ kind: 'tool', id: 's-' + item.id, item });
+            const retry = () => [
+              step(tool('t-r1', 'failed', 'npm test')),
+              { kind: 'note', id: 's-note', text: 'Retrying the suite' },
+              step(tool('t-r2', 'ok', 'npm test')),
+              step(tool('t-r3', 'ok', 'npm run build')),
+              step(tool('t-r4', 'ok', 'ls src')),
+            ];
+            const mixed = () => [...retry(), step(tool('t-r5', 'failed', 'npm run lint'))];
+            const resolved = () => [...mixed(), step(tool('t-r6', 'ok', 'npm run lint'))];
+            const verbOf = () => 'working';
+            const formatDuration = (ms) => Math.round(ms / 1000) + 's';
+            let groupSteps = mixed();
+            const root = createRoot(document.getElementById('root'));
+            function render() {
+              flushSync(() => root.render(<>
+                <div data-case="fold-retry"><WorkFold fold={{ kind: 'fold', id: 'fold-retry', durationMs: 60000, steps: retry() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
+                <div data-case="fold-mixed"><WorkFold fold={{ kind: 'fold', id: 'fold-mixed', durationMs: 60000, steps: mixed() }} formatDuration={formatDuration} verbOf={verbOf} /></div>
+                <div data-case="group-live"><WorkGroup group={{ kind: 'group', id: 'group-live', live: true, steps: groupSteps }} formatDuration={formatDuration} verbOf={verbOf} /></div>
+              </>));
+            }
+            function snapshot() {
+              const cases = {};
+              for (const node of document.querySelectorAll('[data-case]')) {
+                cases[node.dataset.case] = {
+                  badge: node.querySelector('.tl-work-head-fails')?.textContent ?? null,
+                  toggle: [...node.querySelectorAll('.ag-failures-toggle button')].map((b) => ({
+                    text: b.textContent, pressed: b.getAttribute('aria-pressed'),
+                  })),
+                  labels: [...node.querySelectorAll('.ag-step-label')].map((n) => n.textContent),
+                  notes: [...node.querySelectorAll('.tl-note')].map((n) => n.textContent),
+                };
+              }
+              const active = document.activeElement;
+              return { cases, active: {
+                tag: active?.tagName ?? null,
+                cls: active?.className ?? null,
+                text: active?.textContent ?? null,
+                pressed: active?.getAttribute?.('aria-pressed') ?? null,
+                case: active?.closest?.('[data-case]')?.dataset.case ?? null,
+              } };
+            }
+            window.fixture = {
+              snapshot,
+              resolveGroup() { groupSteps = resolved(); render(); },
+            };
+            render();
+          `,
+          resolveDir: repo,
+          sourcefile: "failures-only.jsx",
+          loader: "jsx",
+        },
+        bundle: true,
+        platform: "browser",
+        format: "iife",
+        outfile: join(directory, "renderer.js"),
+        logLevel: "silent",
+        loader: { ".woff2": "dataurl", ".woff": "dataurl", ".ttf": "dataurl", ".svg": "dataurl", ".png": "dataurl" },
+      });
+      await writeFile(
+        join(directory, "index.html"),
+        '<!doctype html><html class="theme-dark"><head><meta charset="utf-8"><link rel="stylesheet" href="renderer.css"></head><body><div id="root"></div><script src="renderer.js"></script></body></html>',
+      );
+      await writeFile(join(directory, "main.cjs"), String.raw`
+        const { app, BrowserWindow } = require('electron');
+        app.setPath('userData', process.env.FAILURES_PROFILE);
+        const tick = () => new Promise((done) => setTimeout(done, 60));
+        app.whenReady().then(async () => {
+          let win;
+          try {
+            win = new BrowserWindow({ show: false, webPreferences: { offscreen: true, sandbox: true, nodeIntegration: false, contextIsolation: true } });
+            await win.loadFile(process.env.FAILURES_HTML);
+            const run = async (code) => { const value = await win.webContents.executeJavaScript(code); await tick(); return win.webContents.executeJavaScript('window.fixture.snapshot()'); };
+            const expanded = await run('document.querySelectorAll(".tl-work-head").forEach((b) => b.click()); window.fixture.snapshot()');
+            const mixedFiltered = await run('document.querySelector("[data-case=fold-mixed] .ag-failures-toggle button[aria-pressed=false]:last-child")?.click() ?? document.querySelectorAll("[data-case=fold-mixed] .ag-failures-toggle button")[1].click(); window.fixture.snapshot()');
+            const focused = await run('document.querySelectorAll("[data-case=fold-mixed] .ag-failures-toggle button")[0].click(); document.querySelectorAll("[data-case=group-live] .ag-failures-toggle button")[1].focus(); window.fixture.snapshot()');
+            win.webContents.focus();
+            win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+            win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
+            win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+            await tick();
+            const entered = await run('window.fixture.snapshot()');
+            const liveResolved = await run('window.fixture.resolveGroup(); window.fixture.snapshot()');
+            const result = { expanded, mixedFiltered, focused, entered, liveResolved };
+            await new Promise((done) => process.stdout.write('FAILURES_RESULT:' + JSON.stringify(result) + '\n', done));
+          } catch (error) {
+            process.stderr.write(String(error.stack || error) + '\n');
+            app.exit(1);
+            return;
+          } finally {
+            if (win && !win.isDestroyed()) win.destroy();
+          }
+          app.quit();
+        });
+      `);
+      const electron = createRequire(import.meta.url)("electron") as string;
+      const output = await new Promise<string>((resolveOutput, reject) => {
+        const child = spawn(
+          electron,
+          ["--headless", "--no-sandbox", "--disable-gpu", join(directory, "main.cjs")],
+          {
+            cwd: repo,
+            env: {
+              ...process.env,
+              ELECTRON_DISABLE_SECURITY_WARNINGS: "true",
+              FAILURES_PROFILE: join(directory, "profile"),
+              FAILURES_HTML: join(directory, "index.html"),
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let stdout = "", stderr = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("Failures-only fixture timed out: " + stderr));
+        }, 25_000);
+        child.stdout.on("data", (data) => { stdout += String(data); });
+        child.stderr.on("data", (data) => { stderr += String(data); });
+        child.on("error", (error) => { clearTimeout(timer); reject(error); });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          code === 0 ? resolveOutput(stdout) : reject(new Error(stderr));
+        });
+      });
+      const result = JSON.parse(output.split("FAILURES_RESULT:")[1]!.trim());
+
+      // Retry-only fold, expanded: no badge, no toggle, and the
+      // superseded failed row is still there under All, note in place.
+      const retryCase = result.expanded.cases["fold-retry"];
+      expect(retryCase.badge).toBeNull();
+      expect(retryCase.toggle).toEqual([]);
+      expect(retryCase.labels).toEqual([
+        "Ran npm test", "Ran npm test", "Ran npm run build", "Ran ls src",
+      ]);
+      expect(retryCase.notes).toEqual(["Retrying the suite"]);
+
+      // Mixed fold: badge says 1 failed, failures-only shows that one
+      // unresolved row — not the superseded attempt beside it.
+      expect(result.expanded.cases["fold-mixed"].badge).toBe("1 failed");
+      const mixedCase = result.mixedFiltered.cases["fold-mixed"];
+      expect(mixedCase.badge).toBe("1 failed");
+      expect(mixedCase.labels).toEqual(["Ran npm run lint"]);
+      expect(mixedCase.notes).toEqual([]);
+      expect(mixedCase.toggle).toEqual([
+        { text: "All", pressed: "false" },
+        { text: "Show failures only", pressed: "true" },
+      ]);
+
+      // Keyboard: focus lands on the live group's failures button and
+      // Enter alone filters it to the unresolved row.
+      expect(result.focused.active).toMatchObject({
+        text: "Show failures only", pressed: "false", case: "group-live",
+      });
+      const enteredCase = result.entered.cases["group-live"];
+      expect(enteredCase.labels).toEqual(["Ran npm run lint"]);
+      expect(enteredCase.toggle[1]).toEqual({ text: "Show failures only", pressed: "true" });
+      expect(result.entered.active).toMatchObject({ text: "Show failures only", pressed: "true" });
+
+      // Live update resolves the last failure while that button holds
+      // focus: toggle and badge go, All returns in original order, and
+      // focus is handed to the group head, not dropped on the body.
+      const liveCase = result.liveResolved.cases["group-live"];
+      expect(liveCase.badge).toBeNull();
+      expect(liveCase.toggle).toEqual([]);
+      expect(liveCase.labels).toEqual([
+        "Ran npm test", "Ran npm test", "Ran npm run build", "Ran ls src",
+        "Ran npm run lint", "Ran npm run lint",
+      ]);
+      expect(liveCase.notes).toEqual(["Retrying the suite"]);
+      expect(result.liveResolved.active.case).toBe("group-live");
+      expect(result.liveResolved.active.cls).toContain("tl-work-head");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+  40_000,
+);
