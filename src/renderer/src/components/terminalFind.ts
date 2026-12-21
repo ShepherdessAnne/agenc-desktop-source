@@ -117,9 +117,9 @@ export function findTerminalMatches(
         });
       }
       if (lastRow) {
-        // Trim trailing blank/space cells: padding, not searchable text.
+        // Only unwritten padding may be dropped. Printed spaces are literal.
         let end = rowCells.length;
-        while (end > 0 && rowCells[end - 1]!.text.trim() === "") end -= 1;
+        while (end > 0 && rowCells[end - 1]!.chars === "") end -= 1;
         rowCells.length = end;
       } else {
         // Wrap padding: trailing never-written cells (no chars, width 1)

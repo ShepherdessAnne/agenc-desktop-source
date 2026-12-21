@@ -62,6 +62,16 @@ const key = (partial: Partial<Parameters<typeof terminalFindKeyAction>[0]>) => (
 });
 
 describe("find in terminal scrollback", () => {
+  it("keeps printed trailing spaces but excludes unwritten padding after CRLF", () => {
+    const padding = { chars: "", width: 1 };
+    const buffer = syntheticBuffer([
+      { cells: [...cellsOf("log 1  "), ...Array.from({ length: 5 }, () => padding)] },
+      { cells: Array.from({ length: 12 }, () => padding) },
+    ]);
+    expect(findTerminalMatches(buffer, "1  ")).toEqual([{ line: 0, column: 4, length: 3 }]);
+    expect(findTerminalMatches(buffer, "1   ")).toEqual([]);
+  });
+
   it("matches literal text repeatedly, case-insensitively, with position and total", () => {
     const buffer = syntheticBuffer([
       { text: "$ npm run build" },
@@ -107,7 +117,9 @@ describe("find in terminal scrollback", () => {
       { line: 1, column: 5, length: 5 },
     ]);
     // Trailing padding on the final row is not searchable text.
-    const padded = syntheticBuffer([{ text: "short   " }]);
+    const padded = syntheticBuffer([{
+      cells: [...cellsOf("short"), ...Array.from({ length: 3 }, () => ({ chars: "", width: 1 }))],
+    }]);
     expect(findTerminalMatches(padded, "t   ")).toEqual([]);
   });
 
