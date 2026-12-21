@@ -3,9 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   ACTIVITY_RANGE_PRESETS,
+  ActivityDataTable,
   activityBarLayout,
   activityCsv,
   activityDayKey,
+  activityIndexAt,
+  activityPointRatio,
   activityStats,
   buildActivityRows,
   parseActivityDayKey,
@@ -223,5 +226,211 @@ describe("chart / table / CSV parity", () => {
     expect(markup).toContain("365 day telemetry");
     // Custom inputs stay hidden until Custom is picked.
     expect(markup).not.toContain('type="date"');
+  });
+});
+
+describe("custom range clamping (both endpoints)", () => {
+  const now = new Date(2026, 8, 18, 12); // window 2025-09-19 .. 2026-09-18
+
+  it("clamps a wholly historical range to the earliest day, not outside the window", () => {
+    expect(resolveActivityRange({ startKey: "2020-01-01", endKey: "2020-01-02" }, now))
+      .toMatchObject({ startKey: "2025-09-19", endKey: "2025-09-19", days: 1 });
+    const rows = buildActivityRows([], unfiltered, now, { startKey: "2020-01-01", endKey: "2020-01-02" });
+    expect(rows.map((row) => row.key)).toEqual(["2025-09-19"]);
+  });
+
+  it("clamps a wholly future range to today", () => {
+    expect(resolveActivityRange({ startKey: "2027-01-01", endKey: "2027-01-02" }, now))
+      .toMatchObject({ startKey: "2026-09-18", endKey: "2026-09-18", days: 1 });
+    // Reversed and out of window on both sides still lands inside it.
+    expect(resolveActivityRange({ startKey: "2027-06-01", endKey: "2020-06-01" }, now))
+      .toMatchObject({ startKey: "2025-09-19", endKey: "2026-09-18", days: 365 });
+  });
+});
+
+describe("chart geometry", () => {
+  it("places Activity days at slot centres and Burn points edge to edge", () => {
+    expect(activityPointRatio(0, 7, "activity")).toBeCloseTo(0.5 / 7, 12);
+    expect(activityPointRatio(6, 7, "activity")).toBeCloseTo(6.5 / 7, 12);
+    expect(activityPointRatio(3, 7, "activity")).toBeCloseTo(3.5 / 7, 12);
+    expect(activityPointRatio(0, 7, "burn")).toBe(0);
+    expect(activityPointRatio(6, 7, "burn")).toBe(1);
+    expect(activityPointRatio(3, 7, "burn")).toBeCloseTo(0.5, 12);
+    // A slot centre read back through the pointer mapping is its own day.
+    for (let index = 0; index < 7; index += 1) {
+      expect(activityIndexAt(activityPointRatio(index, 7, "activity") * 700, 700, 7, "activity")).toBe(index);
+      expect(activityIndexAt(activityPointRatio(index, 7, "burn") * 700, 700, 7, "burn")).toBe(index);
+    }
+  });
+
+  it("centres a single day in both views", () => {
+    expect(activityPointRatio(0, 1, "activity")).toBe(0.5);
+    expect(activityPointRatio(0, 1, "burn")).toBe(0.5);
+    expect(activityIndexAt(0, 700, 1, "burn")).toBe(0);
+    expect(activityIndexAt(700, 700, 1, "activity")).toBe(0);
+  });
+});
+
+describe("local midnight east of UTC (Asia/Tokyo)", () => {
+  it("keys days by the Tokyo calendar date, not the UTC date", () => {
+    const previous = process.env.TZ;
+    process.env.TZ = "Asia/Tokyo";
+    try {
+      // 2026-09-17T15:00Z is exactly local midnight starting 18 Sep in
+      // Tokyo (UTC+9, no DST); slicing the UTC ISO string would key it
+      // 2026-09-17.
+      const midnight = new Date(Date.UTC(2026, 8, 17, 15, 0, 0));
+      expect(midnight.getTimezoneOffset()).toBe(-540);
+      expect(midnight.toISOString().slice(0, 10)).toBe("2026-09-17");
+      expect(activityDayKey(midnight)).toBe("2026-09-18");
+      expect(parseActivityDayKey("2026-09-18")?.toISOString()).toBe("2026-09-17T15:00:00.000Z");
+      const rows = buildActivityRows([], unfiltered, midnight, 7);
+      expect(rows.map((row) => row.key)).toEqual([
+        "2026-09-12", "2026-09-13", "2026-09-14", "2026-09-15",
+        "2026-09-16", "2026-09-17", "2026-09-18",
+      ]);
+      expect(resolveActivityRange(7, midnight))
+        .toMatchObject({ startKey: "2026-09-12", endKey: "2026-09-18", days: 7 });
+    } finally {
+      if (previous === undefined) delete process.env.TZ;
+      else process.env.TZ = previous;
+    }
+  });
+});
+
+describe("model filter across selected ranges", () => {
+  const now = new Date(2026, 8, 18, 12);
+  const modelA = { provider: null, model: "model-a" };
+
+  // Mixed models every day; model-a absent on the 13th, the 15th has no
+  // bucket at all, the 14th's model-a cost is estimated and the 16th's
+  // is unknown. Earlier model-a activity sits on 5 and 11 Sep.
+  function mixed(
+    date: string,
+    a: number | null,
+    b: number,
+    aCost: { costUsd: number; costKnown: boolean; costEstimated?: boolean } =
+      { costUsd: (a ?? 0) / 1000, costKnown: true },
+  ): DayBucket {
+    const total = (a ?? 0) + b;
+    const dimB = { totalTokens: b, costUsd: b / 1000, costKnown: true };
+    const dimA = { totalTokens: a ?? 0, ...aCost };
+    return {
+      date,
+      turns: total / 10,
+      inputTokens: total * 0.8,
+      outputTokens: total * 0.2,
+      totalTokens: total,
+      costUsd: dimA.costUsd + dimB.costUsd,
+      costKnown: aCost.costKnown,
+      byProvider: { openai: { totalTokens: total, costUsd: dimA.costUsd + dimB.costUsd, costKnown: aCost.costKnown } },
+      byModel: { ...(a === null ? {} : { "model-a": dimA }), "model-b": dimB },
+      byPair: { ...(a === null ? {} : { "openai:model-a": dimA }), "openai:model-b": dimB },
+    };
+  }
+
+  const days = [
+    mixed("2026-09-05", 1000, 500),
+    mixed("2026-09-11", 990, 10),
+    mixed("2026-09-12", 70, 30),
+    mixed("2026-09-13", null, 50),
+    mixed("2026-09-14", 40, 60, { costUsd: 0.04, costKnown: true, costEstimated: true }),
+    // 2026-09-15 missing entirely.
+    mixed("2026-09-16", 25, 75, { costUsd: 0.025, costKnown: false }),
+    mixed("2026-09-17", 10, 10),
+    mixed("2026-09-18", 5, 95),
+  ];
+
+  function tableCells(rows: ReturnType<typeof buildActivityRows>, view: "activity" | "burn"): string[][] {
+    const markup = renderToStaticMarkup(
+      createElement(ActivityDataTable, { rows, view }),
+    ).replace(/<!--.*?-->/g, "");
+    const body = markup.slice(markup.indexOf("<tbody>"), markup.indexOf("</tbody>"));
+    return [...body.matchAll(/<tr>(.*?)<\/tr>/g)].map((rowMatch) =>
+      [...rowMatch[1]!.matchAll(/<t[hd][^>]*>([^<]*)<\/t[hd]>/g)].map((cell) => cell[1]!),
+    );
+  }
+
+  function expectTableMatchesCsv(
+    rows: ReturnType<typeof buildActivityRows>,
+    view: "activity" | "burn",
+  ): void {
+    const table = tableCells(rows, view);
+    const csv = activityCsv(rows, view).split("\r\n").slice(1).map((line) => line.split(","));
+    expect(table).toHaveLength(rows.length);
+    expect(csv).toHaveLength(rows.length);
+    let cumulative = 0;
+    rows.forEach((row, index) => {
+      cumulative += row.tokens;
+      const cells = table[index]!;
+      const line = csv[index]!;
+      const at = view === "burn" ? 1 : 0; // cumulative column shifts the rest
+      expect(cells[0]).toBe(row.key);
+      expect(line[0]).toBe(row.key);
+      expect(Number(cells[1].replace(/,/g, ""))).toBe(row.tokens);
+      expect(Number(line[1])).toBe(row.tokens);
+      if (view === "burn") {
+        expect(Number(cells[2].replace(/,/g, ""))).toBe(cumulative);
+        expect(Number(line[2])).toBe(cumulative);
+      }
+      expect(Number(cells[2 + at].replace(/,/g, ""))).toBe(Math.round(row.input));
+      expect(Number(line[2 + at])).toBe(Math.round(row.input));
+      expect(Number(cells[3 + at].replace(/,/g, ""))).toBe(Math.round(row.output));
+      expect(Number(line[3 + at])).toBe(Math.round(row.output));
+      expect(Number(cells[4 + at])).toBe(row.turns);
+      expect(Number(line[4 + at])).toBe(row.turns);
+      const tableCost = cells[5 + at]!;
+      const csvCost = line[5 + at]!;
+      expect(line[6 + at]).toBe(String(row.costEstimated === true));
+      if (!row.costKnown) {
+        expect(csvCost).toBe("");
+        expect(tableCost).toBe("Not available");
+      } else {
+        expect(Number(csvCost)).toBeCloseTo(row.cost, 12);
+        expect(Number(tableCost.replace(/[$,]| estimated/g, ""))).toBeCloseTo(row.cost, 12);
+        expect(tableCost.endsWith(" estimated")).toBe(row.costEstimated === true);
+      }
+    });
+  }
+
+  it("keeps the model filter when the range changes, excluding earlier activity", () => {
+    const month = buildActivityRows(days, modelA, now, 30);
+    expect(month).toHaveLength(30);
+    expect(activityStats(month, now).total).toBe(2140); // 1000 + 990 + 150, model-b never counted
+
+    const week = buildActivityRows(days, modelA, now, 7);
+    expect(week.map((row) => [row.key, row.tokens])).toEqual([
+      ["2026-09-12", 70], ["2026-09-13", 0], ["2026-09-14", 40],
+      ["2026-09-15", 0], ["2026-09-16", 25], ["2026-09-17", 10],
+      ["2026-09-18", 5],
+    ]);
+    const stats = activityStats(week, now);
+    expect(stats).toMatchObject({ total: 150, peak: 70, today: 5, costKnown: false, costEstimated: true });
+    // Input/output/turns scale by model-a's share of each day.
+    expect(week[0]).toMatchObject({ input: 56, output: 14, turns: 7 });
+    expect(week[4]?.costKnown).toBe(false);
+    expect(week[2]?.costEstimated).toBe(true);
+
+    const custom = buildActivityRows(days, modelA, now, { startKey: "2026-09-14", endKey: "2026-09-18" });
+    expect(custom.map((row) => row.tokens)).toEqual([40, 0, 25, 10, 5]);
+    expect(activityStats(custom, now).total).toBe(80);
+  });
+
+  it("renders Data rows identical to the CSV in both modes, cumulative reset per range", () => {
+    const week = buildActivityRows(days, modelA, now, 7);
+    expectTableMatchesCsv(week, "activity");
+    expectTableMatchesCsv(week, "burn");
+    // Burn cumulative starts at the first selected day (70), not at the
+    // excluded earlier model-a activity, and ends at the range total.
+    const burn = activityCsv(week, "burn").split("\r\n").slice(1);
+    expect(Number(burn[0]!.split(",")[2])).toBe(70);
+    expect(Number(burn[burn.length - 1]!.split(",")[2])).toBe(150);
+
+    const custom = buildActivityRows(days, modelA, now, { startKey: "2026-09-14", endKey: "2026-09-18" });
+    expectTableMatchesCsv(custom, "activity");
+    expectTableMatchesCsv(custom, "burn");
+    const customBurn = activityCsv(custom, "burn").split("\r\n").slice(1);
+    expect(Number(customBurn[0]!.split(",")[2])).toBe(40);
+    expect(Number(customBurn[customBurn.length - 1]!.split(",")[2])).toBe(80);
   });
 });

@@ -132,9 +132,12 @@ export function resolveActivityRange(
     end = parseActivityDayKey(range.endKey) ?? today;
     start = parseActivityDayKey(range.startKey) ?? addCalendarDays(end, -29);
     if (start > end) [start, end] = [end, start];
-    if (end > today) end = today;
-    if (start < earliest) start = earliest;
-    if (start > end) start = end;
+    // Clamp BOTH ends into the window: clamping only the near end of a
+    // wholly historical (or wholly future) range would leave the other
+    // end outside it.
+    const clamp = (day: Date): Date => day < earliest ? earliest : day > today ? today : day;
+    start = clamp(start);
+    end = clamp(end);
   }
   // Count calendar days by walking local midnights; a millisecond
   // difference would miscount across a DST transition.
@@ -382,6 +385,23 @@ export function activityIndexAt(
   return Math.max(0, Math.min(count - 1, index));
 }
 
+/**
+ * Horizontal position of day `index` as a 0..1 share of the plot width.
+ * Activity bars own equal slots, so a day sits at its slot centre
+ * `(index + .5) / count`; the burn line spreads its points edge to edge,
+ * `index / (count - 1)`. A single day is centred in both views. Axis
+ * ticks, the today marker, the hover line and keyboard focus all read
+ * this, so they cannot drift half a slot from the bars they label.
+ */
+export function activityPointRatio(
+  index: number,
+  count: number,
+  view: "activity" | "burn",
+): number {
+  if (count <= 1) return 0.5;
+  return view === "activity" ? (index + 0.5) / count : index / (count - 1);
+}
+
 function labelOf(name: string): string {
   return name === "default" ? "unattributed" : name;
 }
@@ -532,6 +552,50 @@ function FilterSelect({
           </div>,
           document.body,
         )}
+    </div>
+  );
+}
+
+/**
+ * The Data table: exactly the rows on screen, in chart/CSV order, with
+ * the burn view's running total (reset at the first selected day) when
+ * that view is active.
+ */
+export function ActivityDataTable({ rows, view }: {
+  readonly rows: readonly DayRow[];
+  readonly view: "activity" | "burn";
+}): ReactNode {
+  let cumulative = 0;
+  const cumulativeTotals = rows.map((row) => (cumulative += row.tokens));
+  return (
+    <div className="tka-table-scroll">
+      <table>
+        <caption>{view === "burn" ? "Cumulative token burn" : "Daily token activity"} data</caption>
+        <thead>
+          <tr>
+            <th scope="col">Date</th>
+            <th scope="col">Tokens</th>
+            {view === "burn" && <th scope="col">Cumulative</th>}
+            <th scope="col">Input</th>
+            <th scope="col">Output</th>
+            <th scope="col">Turns</th>
+            <th scope="col">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr key={row.key}>
+              <th scope="row">{row.key}</th>
+              <td>{formatChartNumber(row.tokens, undefined, true)}</td>
+              {view === "burn" && <td>{formatChartNumber(cumulativeTotals[index] ?? 0, undefined, true)}</td>}
+              <td>{formatChartNumber(Math.round(row.input), undefined, true)}</td>
+              <td>{formatChartNumber(Math.round(row.output), undefined, true)}</td>
+              <td>{row.turns}</td>
+              <td>{activityCostLabel(row.cost, row.costKnown, row.costEstimated, true)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -710,22 +774,32 @@ export function TokenActivityDashboard({ previewDays }: {
       } else {
         let sum = 0;
         const cumulative = rows.map(row => (sum += row.tokens));
-        const slot = plotWidth / Math.max(1, rows.length - 1);
-        ctx.beginPath();
-        cumulative.forEach((value, index) => {
-          const x = left + index * slot, y = bottom - value / axisMax * plotHeight;
-          if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        });
-        ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.strokeStyle = accent; ctx.stroke();
-        ctx.lineTo(right, bottom); ctx.lineTo(left, bottom); ctx.closePath();
-        ctx.globalAlpha = .10; ctx.fillStyle = accent; ctx.fill(); ctx.globalAlpha = 1;
+        const pointX = (index: number): number =>
+          left + activityPointRatio(index, rows.length, "burn") * plotWidth;
+        if (rows.length === 1) {
+          // One day has no line to draw: a lone moveTo would stroke
+          // nothing and the area fill would leave a misleading triangle,
+          // so render the day as a centred point.
+          ctx.beginPath();
+          ctx.arc(pointX(0), bottom - (cumulative[0] ?? 0) / axisMax * plotHeight, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = accent; ctx.fill();
+        } else {
+          ctx.beginPath();
+          cumulative.forEach((value, index) => {
+            const x = pointX(index), y = bottom - value / axisMax * plotHeight;
+            if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          });
+          ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.strokeStyle = accent; ctx.stroke();
+          ctx.lineTo(right, bottom); ctx.lineTo(left, bottom); ctx.closePath();
+          ctx.globalAlpha = .10; ctx.fillStyle = accent; ctx.fill(); ctx.globalAlpha = 1;
+        }
         if (hoverRef.current !== null) {
-          ctx.beginPath(); ctx.arc(left + hoverRef.current * slot, bottom - (cumulative[hoverRef.current] ?? 0) / axisMax * plotHeight, 3, 0, Math.PI * 2);
+          ctx.beginPath(); ctx.arc(pointX(hoverRef.current), bottom - (cumulative[hoverRef.current] ?? 0) / axisMax * plotHeight, 3, 0, Math.PI * 2);
           ctx.fillStyle = accent; ctx.fill();
         }
       }
       if (hoverRef.current !== null) {
-        const x = left + (view === "activity" ? (hoverRef.current + .5) / rows.length : hoverRef.current / Math.max(1, rows.length - 1)) * plotWidth;
+        const x = left + activityPointRatio(hoverRef.current, rows.length, view) * plotWidth;
         ctx.beginPath(); ctx.moveTo(Math.round(x) + .5 / size.scale, top); ctx.lineTo(Math.round(x) + .5 / size.scale, bottom);
         ctx.strokeStyle = ink; ctx.lineWidth = 1; ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]);
       }
@@ -744,7 +818,7 @@ export function TokenActivityDashboard({ previewDays }: {
     const marks: { readonly left: number; readonly label: string }[] = [];
     const plotWidth = Math.max(0, chartWidth - 51);
     const at = (index: number): number =>
-      43 + (rows.length > 1 ? (plotWidth * index) / (rows.length - 1) : plotWidth / 2);
+      43 + activityPointRatio(index, rows.length, view) * plotWidth;
     if (rows.length <= 31) {
       // A short range has at most one month boundary; label its actual
       // first, middle and last days instead.
@@ -768,7 +842,7 @@ export function TokenActivityDashboard({ previewDays }: {
       });
     });
     return marks;
-  }, [rows, chartWidth]);
+  }, [rows, chartWidth, view]);
 
   const handlePointer = (
     event: React.PointerEvent<HTMLCanvasElement>,
@@ -800,7 +874,7 @@ export function TokenActivityDashboard({ previewDays }: {
     event.preventDefault();
     next = Math.max(0, Math.min(todayIndex, next));
     setHover(next);
-    const x = 43 + Math.max(0, chartWidth - 51) * next / Math.max(1, todayIndex);
+    const x = 43 + Math.max(0, chartWidth - 51) * activityPointRatio(next, rows.length, view);
     const left = x + 186 > chartWidth ? x - 186 : x + 12;
     setTip({ left: Math.max(0, Math.min(chartWidth - 174, left)), top: 8, row: rows[next]! });
   };
@@ -832,6 +906,15 @@ export function TokenActivityDashboard({ previewDays }: {
         ? labelOf(filter.provider)
         : "all providers";
   const ratioSum = stats.month.input + stats.month.output;
+  // Raw date inputs can hold a reversed or out-of-window range while
+  // typing; on blur commit the normalised range so the inputs always
+  // show the days the rows actually describe.
+  const commitCustom = (): void => {
+    const resolved = resolveActivityRange(custom);
+    const normalized = { startKey: resolved.startKey, endKey: resolved.endKey };
+    setCustom(normalized);
+    setRange(normalized);
+  };
   const controls = (
       <div className="tka-controls">
         <div className="tka-filters">
@@ -888,6 +971,7 @@ export function TokenActivityDashboard({ previewDays }: {
                 value={custom.startKey}
                 min={resolveActivityRange(ACTIVITY_WINDOW_DAYS).startKey}
                 max={custom.endKey}
+                onBlur={commitCustom}
                 onChange={(event) => {
                   const next = { ...custom, startKey: event.target.value };
                   setCustom(next);
@@ -904,6 +988,7 @@ export function TokenActivityDashboard({ previewDays }: {
                 value={custom.endKey}
                 min={custom.startKey}
                 max={activityDayKey(new Date())}
+                onBlur={commitCustom}
                 onChange={(event) => {
                   const next = { ...custom, endKey: event.target.value };
                   setCustom(next);
@@ -967,7 +1052,9 @@ export function TokenActivityDashboard({ previewDays }: {
         </div>
         <div
           className="tka-metric"
-          title={`Average per calendar day over the last ${rows.length} days`}
+          title={typeof range === "number"
+            ? `Average per calendar day over the last ${rows.length} days`
+            : `Average per calendar day over the selected ${rows.length} days (${rows[0]?.key ?? ""} – ${rows[rows.length - 1]?.key ?? ""})`}
         >
           <strong>{formatCount(Math.round(stats.dailyAvg))}</strong>
           <span>daily avg</span>
@@ -1011,7 +1098,7 @@ export function TokenActivityDashboard({ previewDays }: {
           />
           {chartWidth > 0 && rows[todayIndex]?.key === activityDayKey(new Date()) && <div
             className="tka-today"
-            style={{ left: 43 + Math.max(0, chartWidth - 51) * todayIndex / Math.max(1, rows.length - 1) }}
+            style={{ left: 43 + Math.max(0, chartWidth - 51) * activityPointRatio(todayIndex, rows.length, view) }}
           />}
           {stats.total === 0 && <div className="tka-chart-empty">No token activity in this period</div>}
           {tip !== null && (
@@ -1054,16 +1141,16 @@ export function TokenActivityDashboard({ previewDays }: {
             </span>
           ))}
         </div>
-        {showData && <div className="tka-table-scroll"><table><caption>{view === "burn" ? "Cumulative token burn" : "Daily token activity"} data</caption><thead><tr><th scope="col">Date</th><th scope="col">Tokens</th>{view === "burn" && <th scope="col">Cumulative</th>}<th scope="col">Input</th><th scope="col">Output</th><th scope="col">Turns</th><th scope="col">Cost</th></tr></thead><tbody>{rows.map((row, index) => <tr key={row.key}><th scope="row">{row.key}</th><td>{formatChartNumber(row.tokens, undefined, true)}</td>{view === "burn" && <td>{formatChartNumber(cumulativeTotals[index] ?? 0, undefined, true)}</td>}<td>{formatChartNumber(Math.round(row.input), undefined, true)}</td><td>{formatChartNumber(Math.round(row.output), undefined, true)}</td><td>{row.turns}</td><td>{activityCostLabel(row.cost, row.costKnown, row.costEstimated, true)}</td></tr>)}</tbody></table></div>}
+        {showData && <ActivityDataTable rows={rows} view={view} />}
       </div>
 
       <footer className="tka-breakdown">
         <div className="tka-breakdown-labels">
           <span>
-            INPUT <b>{formatCount(Math.round(stats.month.input))}</b>
+            This month INPUT <b>{formatCount(Math.round(stats.month.input))}</b>
           </span>
           <span>
-            OUTPUT <b>{formatCount(Math.round(stats.month.output))}</b>
+            This month OUTPUT <b>{formatCount(Math.round(stats.month.output))}</b>
           </span>
         </div>
         <div className="tka-ratio">
