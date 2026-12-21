@@ -101,4 +101,21 @@ describe("JobRating review form", () => {
     expect(source).toContain(">Cancel</button>");
     expect(source).toContain("onReview(stars, text.trim())");
   });
+
+  it("keeps the stars row compact, the review label strong and the count quiet at the right", () => {
+    const source = readFileSync(join(import.meta.dirname, "JobRating.tsx"), "utf8");
+    const css = readFileSync(join(import.meta.dirname, "../../../market.css"), "utf8");
+    expect(source).toContain('market-field-row market-review-stars"><span>Review stars</span>');
+    expect(source).toContain('market-review-text"><span>Public review</span>');
+    expect(source).toContain('className="market-muted market-review-count" id={spaceId}');
+    // One line, and the one-digit select never takes the narrow full-width rule.
+    expect(css).toContain(".market-review-stars > span { flex: none; white-space: nowrap; }");
+    expect(css).toContain(".market-inquiry-form .market-review-stars > .market-select");
+    expect(css).toContain(".market-inquiry-form .market-review-stars > .select.market-dropdown { flex: 0 0 auto; width: 64px; max-width: 64px; }");
+    expect(css).toContain(".market-review-text > span { color: var(--text); font-weight: 600; }");
+    expect(css).toContain(".market-review-count { margin-top: -4px; font-size: 12px; text-align: right;");
+    // The disclosure stays immediately before the publish actions.
+    expect(source.indexOf('<p className="market-muted">{PUBLIC_REVIEW_LINE}</p>'))
+      .toBeLessThan(source.lastIndexOf('className="market-actions"'));
+  });
 });

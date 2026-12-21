@@ -120,14 +120,14 @@ export function JobRating({ quote, actualStars, reputation, onQuote, onRate, onR
     {review ? <p>Verified creator review by {review.creator}: {review.stars} of 5. {review.text}</p> : onReview && (!writing
       ? <button type="button" className="market-button" onClick={() => setWriting(true)}>Leave a review</button>
       : <form className="market-inquiry-form" onSubmit={e => { e.preventDefault(); onReview(stars, text.trim()); }}>
-        <label className="market-field market-field-row">Review stars <MarketSelect ariaLabel="Review stars" value={String(stars)}
+        <label className="market-field market-field-row market-review-stars"><span>Review stars</span> <MarketSelect ariaLabel="Review stars" value={String(stars)}
           options={STAR_CHOICES} onChange={value => setStars(Number(value))} /></label>
-        <label className="market-field">Public review <textarea className="market-textarea" maxLength={PUBLIC_REVIEW_LIMIT}
+        <label className="market-field market-review-text"><span>Public review</span> <textarea className="market-textarea" maxLength={PUBLIC_REVIEW_LIMIT}
           aria-describedby={spaceId} value={text}
           onPaste={() => { pasted.current = true; setTimeout(() => { pasted.current = false; }, 0); }}
           onBlur={() => { if (touched.current) setAnnouncedSpace(publicReviewSpaceWords(text)); }}
           onChange={e => changeReview(e.target.value)}/></label>
-        <p className="market-muted" id={spaceId}>{publicReviewSpaceWords(text)}</p>
+        <p className="market-muted market-review-count" id={spaceId}>{publicReviewSpaceWords(text)}</p>
         <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">{announcedSpace}</span>
         <p className="market-muted">{PUBLIC_REVIEW_LINE}</p>
         <div className="market-actions">
