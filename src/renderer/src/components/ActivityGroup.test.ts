@@ -185,6 +185,53 @@ describe("Failures only in a long activity group", () => {
     expect(html).toContain("ag-step");
   });
 
+  it("keeps a two-step failed-then-successful group at its baseline rendering", () => {
+    // Short groups are unchanged, full stop: the superseded attempt
+    // in a two-step group is NOT muted neutral and gains no
+    // "Retried successfully" text — that treatment is long-group
+    // only, where the badge/toggle/filter need it.
+    const html = renderToStaticMarkup(
+      createElement(ActivityGroup, {
+        entries: [
+          { kind: "tool", item: tool("t-611", "Bash", "failed", "npm test") },
+          { kind: "tool", item: tool("t-612", "Bash", "ok", "npm test") },
+        ] as ActivityEntry[],
+      }),
+    );
+    expect(html).toContain("ag-step done err");
+    expect(html).not.toContain("Retried successfully");
+    expect(html).not.toContain("ag-step done retried");
+    expect(html).not.toContain("Failures only");
+  });
+
+  it("closed summary counts unresolved failures, matching the badge and filter", () => {
+    // Baseline counted every failed row in the closed summary. Now
+    // the closed "N failed" is the unresolved set — the same set
+    // the expanded badge, toggle eligibility, red rows, and the
+    // failures-only view read — while All still preserves every
+    // failed row, superseded attempts included, in place.
+    const entries: ActivityEntry[] = [
+      { kind: "tool", item: tool("t-621", "Bash", "failed", "npm test") },
+      note("n-711", "Retrying the suite"),
+      { kind: "tool", item: tool("t-622", "Bash", "ok", "npm test") },
+      { kind: "tool", item: tool("t-623", "Bash", "failed", "npm run lint") },
+      { kind: "tool", item: tool("t-624", "Read") },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(ActivityGroup, { entries, liveNote: "Running the last check" }),
+    );
+    expect(html).toContain("4 steps");
+    expect(html).toContain("1 failed");
+    expect(html).not.toContain("2 failed");
+    expect(html).toContain("Running the last check");
+    // All preserves both failed rows; failures-only is the one
+    // unresolved row the closed count names.
+    expect(entryIds(visibleActivityEntries(entries, false))).toEqual([
+      "t-621", "n-711", "t-622", "t-623", "t-624",
+    ]);
+    expect(entryIds(visibleActivityEntries(entries, true))).toEqual(["t-623"]);
+  });
+
   it("preserves the full group count and collapsed live status", () => {
     const html = renderToStaticMarkup(
       createElement(ActivityGroup, {

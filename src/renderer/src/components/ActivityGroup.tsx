@@ -409,12 +409,15 @@ export function ActivityGroup({
   const failed = unresolvedFailedTools(tools).size;
   const retried = retriedSuccessfullyTools(tools);
   const [failuresOnly, setFailuresOnly] = useFailuresOnly(failed);
-  // Small piles never fold: two bars ARE the compact form.
+  // Small piles never fold: two bars ARE the compact form. Short
+  // groups stay exactly as they were — original row props, so a
+  // failed-then-successful pair still reads as it did before the
+  // toggle existed (no neutral muting, no added status text).
   if (tools.length <= 2) {
     return (
       <div className="ag-steps">
         {tools.map((item) => (
-          <StepRow key={item.id} item={item} retriedSuccessfully={retried.has(item)} />
+          <StepRow key={item.id} item={item} />
         ))}
       </div>
     );
